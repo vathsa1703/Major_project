@@ -339,6 +339,137 @@ voi:
   age_s: 0                      # reporting interval, s (each phone reports at its own phase, and once on attach)
   rng_stream: 7100              # rng key (scenario, 7100, rep, k): k 0 = who reports, 1 = report phases, 2 = GPS errors
 
+# Find-and-serve study (approved 2026-10-26; design reviewed 2026-10-26; docs/prereg/find_serve.md; search.py,
+# search_exp.py). The survivors' positions are HIDDEN from the search pilots: the drone only hears the phones' uplink
+# (how loud, which temporary ID), must work out where people are (LOCATE) and then park where the people it found get the
+# best NOMA service (SERVE). Detection is modelled but expected to be nearly complete (link budget ~130 dB), so the study
+# is "locate and serve"; the `rubble` arm (exploratory) is where detection binds.
+# Used ONLY by search.py / search_exp.py (profiles search_*); nothing else reads it, so every other result is bit-exact.
+# Every entry: value, unit, source or ENGINEERING ASSUMPTION, sensitivity range.
+search:
+  # --- the TRUE world (search.SearchWorld): ONE large-scale channel per (phone, drone position) that feeds BOTH the
+  # uplink measurements and the downlink service in env.step (via env.truth_hook)
+  ue_power_dbm: 23.0            # phone transmit power, dBm. 3GPP TS 36.101 power class 3 (23 dBm): VERIFY. Assumes the
+                                # phone transmits at Pmax (power control set so, or the power headroom report lets the
+                                # network recover the Tx power). Range 20-23
+  p_on: 0.6                     # share of people whose phone is switched on (fixed per person and episode; nested over
+                                # p_on). ENGINEERING ASSUMPTION; range 0.2-1.0 (ladder 0.3 / 0.6 / 1.0)
+  los_state: true               # each link is LoS or NLoS (eta_LoS vs eta_NLoS of `a2g`), drawn with Al-Hourani's P_LoS
+                                # as the probability, spatially consistent (correlated in the angle seen from the phone);
+                                # false = the textbook mean curve (sensitivity arm)
+  los_corr_rad: 0.1             # angular correlation scale of the LoS state (correlation exp(-angle / this)), rad.
+                                # ENGINEERING ASSUMPTION (~ 30 m of drone motion at 300 m range); range 0.03-0.3
+  sigma_ground_db: 4.2          # static shadowing of the phone's own surroundings, dB: make_dataset.ShadowField over the
+                                # phone position (nearby phones alike). ENGINEERING ASSUMPTION (6 dB total split ~ 4.2 +
+                                # 4.2 in power); range 0-7 (ladder total 0 / 6 / 10 dB)
+  ground_corr_m: 50.0           # correlation length of the ground part between phones, m (as mismatch.shadow_corr_m).
+                                # ENGINEERING ASSUMPTION; range 10-200
+  sigma_link_db: 4.2            # link shadowing correlated in the ANGLE (azimuth/elevation) seen from the phone, dB.
+                                # ENGINEERING ASSUMPTION; range 0-7
+  link_corr_rad: 0.1            # its angular correlation scale, rad: exp(-angle / this). At 300 m range 0.1 rad = 30 m of
+                                # drone motion, Gudmundson's (1991, Electronics Letters 27(23): VERIFY) distance scale.
+                                # ENGINEERING ASSUMPTION; range 0.03-0.3
+  field_features: 64            # ENGINEERING CHOICE: cosines per phone in the random-Fourier field generator
+  sigma_ff_db: 5.57             # std of ONE Rayleigh fast-fading power sample in dB (10 log10 of a unit exponential:
+                                # 5.57 dB, a textbook fact). UPLINK MEASUREMENT ONLY (the downlink uses the average
+                                # channel, fading.enabled false). Gaussian in dB assumed
+  ff_samples: 4                 # K fading samples averaged in each 1 s measurement: residual std sigma_ff / sqrt(K).
+                                # ENGINEERING ASSUMPTION; range 1-16
+  b_meas_hz: 1080000            # measurement bandwidth, Hz: 6 LTE resource blocks x 180 kHz (PRACH / SRS-like).
+                                # ENGINEERING ASSUMPTION
+  nf_db: 7.0                    # drone receiver noise figure, dB. ENGINEERING ASSUMPTION (= noise_figure_db); range 5-9
+  snr_detect_db: 0.0            # a phone is heard (and attached: it can be served) when its SNR >= this, dB.
+                                # ENGINEERING ASSUMPTION; range -10..+5. Phones are assumed held in RRC_CONNECTED with
+                                # periodic SRS (a real cell limits connected users); attach collisions are out of scope
+  rubble:                       # EXPLORATORY arm: trapped (rescue-class) phones get an extra STATIC per-phone loss
+    enabled: false
+    classes: [rescue]
+    loss_db_range: [10, 30]     # uniform, dB. ENGINEERING ASSUMPTION
+  ta:                           # EXPLORATORY arm: timing advance (ToA) as a second measurement
+    enabled: false
+    step_m: 78.12               # LTE TA granularity 16 Ts = 0.52 us -> 78.12 m of one-way range (3GPP TS 36.213: VERIFY)
+    nlos_bias_mean_m: 30.0      # NLoS links add an exponential excess path, mean m (static per phone). ENGINEERING
+                                # ASSUMPTION; range 10-100
+  placebo: false                # control C2: the RSS values are shuffled across the heard IDs every second
+  central_cluster_m: null       # control C3: all people moved into ONE cluster of this radius at the map centre (m);
+                                # null = off. The search cannot help there
+  rng_stream: 7300              # rng keys (scenario, 7300, rep, k): k 0 phones on, 1 LoS field, 2 link field, 3 fading,
+                                # 4 rubble, 5 TA bias, 6 placebo, 7 central cluster; the ground field is ShadowField draw
+                                # 7300 + rep (its own stream: never the mismatch study's draw 0)
+  # --- the ESTIMATOR (search.PhoneTracker). Its nuisance parameters are FIXED CONSTANTS here, never copied from the truth
+  # above: when the ladder changes the truth, the estimator is mis-specified (graceful degradation is what we measure)
+  est:
+    likelihood: mixture         # mixture = P_LoS N(mu_LoS, s) + (1 - P_LoS) N(mu_NLoS, s) on the textbook model (Al-Hourani
+                                # + KNOWN buildings); gaussian = the mean curve only (sensitivity arm)
+    sigma_link_db: 4.2          # assumed link noise std, dB (plus the known fading residual sigma_ff / sqrt(K))
+    sigma_offset_db: 4.2        # assumed std of one unknown per-phone offset b (static shadowing, UE power tolerance,
+                                # body loss), dB; b ~ N(0, s_b^2) is marginalised (3-node Gauss-Hermite), so in effect
+                                # the likelihood works on RSS DIFFERENCES between spots
+    miss_floor: 0.01            # P(not heard) is floored: eps + (1 - eps) Phi(.) (a missed phone may just be busy)
+    outlier_prob: 0.1           # robust likelihood: a spot is "unexplained" (unknown building, deep shadow) with this
+    outlier_window_db: 60.0     # probability, then any RSS in a 60 dB window is equally likely. ENGINEERING CHOICES
+                                # (development: the 4 hidden buildings alone moved far phones by ~300 m without it)
+    spot_m: 30.0                # seconds measured within this distance of a spot's first position are averaged into ONE
+                                # spot (the shadowing is shared, so it is not counted many times). ENGINEERING CHOICE
+    angle_corr_rad: 0.1         # assumed angular decorrelation of the channel seen from the phone (rad): a spot counts
+                                # w = min(1, spot_m / (this x range)) times (tempered likelihood); null = every spot
+                                # counts fully. ENGINEERING CHOICE (a constant, not read from the truth)
+    grid_m: 20.0                # posterior grid, m (2 km map: 10,000 cells x 3 offset nodes, float32)
+    refine_m: 5.0               # local refinement of compact posteriors (bilinear interpolation of the log-posterior
+                                # inside the mode's window, NOT a re-evaluation of the likelihood), m
+    hpd: 0.9                    # credible mass of the highest-posterior-density (HPD) region
+    locate_radius_m: 30.0       # located = HPD area <= pi x this^2 AND one connected mode. ENGINEERING ASSUMPTION (a
+                                # ground team can search a 30 m circle); range 20-50
+    mode_radius_m: 200.0        # point estimate of a phone that is not compact: posterior mean within this of the MAP cell
+    p_on_assumed: 0.6           # the planner's guess of the switched-on share (people ~ heard / this), for the bandwidth
+    chunk: 64                   # ENGINEERING CHOICE (memory): phones per vectorised block
+    track_every: 1              # 1 = follow every heard phone (all pre-registered runs). S0* TUNING ONLY uses 4 (every
+                                # 4th phone ID, the same subset in the denominator) to save run time
+  score_error_m: 50.0           # SCORING ONLY (truth): correctly located = located AND estimate within this, m
+  # --- the pilots (decide every baselines.replan_every_steps = 10 s, like every other pilot)
+  h_search_m: 120.0             # search altitude of S2, m. NOTE: 120 m (400 ft) is the usual legal limit for drones (EU
+                                # 2019/947 open category, US FAA Part 107); emergency flights may get an exemption
+  arrive_tol_m: 1.0             # arrived at a waypoint = within this distance, horizontally and vertically
+  s0:                           # S0* lawnmower (boustrophedon), then serve. Tuned on dev seeds 0-9 over altitude
+    altitude_m: 120             # {50, 80, 120} x spacing {400, 700, 1000} x orientation {x, y} (search_exp.py tune-s0),
+    spacing_m: 700              # then FROZEN: values below = PLACEHOLDER until the tuning is run (see the pre-registration)
+    orientation: y              # lanes parallel to this axis
+  s1:                           # S1 informative search (D-optimal Fisher information gathered along the next 10 s leg)
+    altitudes_m: [50, 100, 150]
+    samples: 8                  # posterior samples per phone (systematic resampling). ENGINEERING CHOICE
+    leg_step_m: 30.0            # the leg is sampled every this many metres (one spot each). ENGINEERING CHOICE
+    detect_term: false          # S1d (rubble arm): add new_phone_nats x expected NEW phones heard
+    new_phone_nats: 3.0         # value of hearing a new phone, nats (~ log(map area / ring area)). ENGINEERING CHOICE
+    rubble_assumed_db: 20.0     # S1d: the extra loss it assumes for an unheard trapped phone, dB
+  s2:
+    side_m: 500.0               # S2: the corners of a square of this side around the start, then serve
+  fs:                           # FS = S1 until the stopping rule (no truth used), then serve and keep listening
+    stop_located_share: 0.8     # stop when this share of the HEARD phones is located, OR the predicted coverage gain of
+    max_search_frac: 0.4        # more search < the coverage lost by searching another 10 s, OR at t >= this x T (the
+                                # mission length: 360 s of 900, 120 s of 300). ENGINEERING CHOICE
+  b0c_altitude_m: 150           # B0c (best fixed centre spot): altitude tuned on dev seeds over altitude_levels_m
+                                # (search_exp.py tune-b0c); PLACEHOLDER until the tuning is run
+  # --- seeds (pre-registration): development ONLY on 0-19; the evaluation seeds are refused by search_exp.py while
+  # docs/prereg/find_serve.md is still a DRAFT
+  seeds_dev: [0, 19]
+  seeds_eval: [3000, 3039]
+  # --- cells: the noise ladder (one factor at a time) and the controls. Each = overrides of `search:` / `mismatch:`
+  cells:
+    base: {}                                                          # 6 dB, LoS state, 4 hidden buildings, p_on 0.6
+    sh0: {search: {sigma_ground_db: 0.0, sigma_link_db: 0.0}}
+    sh10: {search: {sigma_ground_db: 7.07, sigma_link_db: 7.07}}
+    hid0: {mismatch: {hidden_obstacles: 0}}
+    pon03: {search: {p_on: 0.3}}
+    pon10: {search: {p_on: 1.0}}
+    los0: {search: {los_state: false}}
+    gauss: {search: {est: {likelihood: gaussian}}}
+    ta: {search: {ta: {enabled: true}}}
+    rubble: {search: {rubble: {enabled: true}}}
+    c1_clean: {search: {sigma_ground_db: 0.0, sigma_link_db: 0.0, sigma_ff_db: 0.0, p_on: 1.0, los_state: false,
+                        est: {likelihood: gaussian, p_on_assumed: 1.0}}, mismatch: {hidden_obstacles: 0}}
+    c2_placebo: {search: {placebo: true}}
+    c3_central: {search: {central_cluster_m: 150.0}}
+
 # B6fc, the forecasting greedy pilot (D-52 phase 3; baselines.B6Forecast). Every K steps it scores B6's candidates by
 # the mean coverage over [arrival, arrival + window_s] for a FORECAST of the active users (velocity extrapolation from the
 # last frame; in announced competing-sites cells also the announced A -> B move). Used by no other pilot and no default.
@@ -492,6 +623,25 @@ profiles:
     env: {access: noma_opt}
     access: {sic_eps: 0.05, rescue_first: true}
     place: {name: kathmandu_bagmati}
+
+  # Find-and-serve (section `search:` above; docs/prereg/find_serve.md): the model-mismatch family (`rl_static`: still
+  # crowds = trapped people, 2 x 2 km, 3-8 known buildings) with the owner's G5 settings (D-48: noma_opt, sic_eps 0.05,
+  # rescue first, a_max 4) and 4 HIDDEN buildings (true world only: estimator and planners do not know them). The
+  # search's own truth (LoS state, shadowing, rubble) is section `search:`.
+  # PRIMARY (owner, 2026-10-26): a 15-minute mission (900 s, 1 s steps) with a 48 Wh battery (3 x 16 Wh). A full search
+  # of 2 x 2 km is impossible in 300 s (at most 4.5 km of flight vs ~14 km for a 300 m-spaced lawnmower). 48 Wh is an
+  # ENGINEERING ASSUMPTION for a larger drone carrying a small base station: the Zeng energy model does NOT add battery
+  # or payload weight, so this is "a realistic mission length", not a calibrated real drone (typical figures quoted from
+  # memory, TO VERIFY: ~1 kg camera drone ~77 Wh / ~40 min; ~6-9 kg professional drone ~550 Wh / ~50 min).
+  search_static_900:
+    <<: *mm
+    mobility: {choices: [static], episode_steps: 900}
+    energy: {battery_wh: 48}
+    mismatch: {hidden_obstacles: 4}
+  # SECONDARY comparison arm: the project's usual 5-minute / 16 Wh setting (lines up with the other studies)
+  search_static_300:
+    <<: *mm
+    mismatch: {hidden_obstacles: 4}
 
 # Reinforcement learning (Gate G4). Train on the training seeds only; pick models on val; touch test once at the end.
 rl:

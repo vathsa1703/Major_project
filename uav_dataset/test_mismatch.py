@@ -35,7 +35,7 @@ def grid_xyz(L, n=6, h=(60.0, 150.0, 300.0)):
 
 # ---------------------------------------------------------------- off = the old game
 def test_mismatch_is_off_by_default_and_in_every_old_profile():
-    for p in [None] + [q for q in md.BASE_CFG["profiles"] if not q.startswith("mm_")] + ["mm_none"]:
+    for p in [None] + [q for q in md.BASE_CFG["profiles"] if not q.startswith(("mm_", "search_"))] + ["mm_none"]:
         md.apply_profile(p)
         assert not md.mismatch_on(), p
     md.apply_profile(None)

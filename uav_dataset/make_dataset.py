@@ -428,6 +428,17 @@ def seeds(split):
 
 
 # ---------------------------------------------------------------- channel + NOMA
+def p_los_al_hourani(theta_deg):
+    """Al-Hourani's LoS probability at elevation angle theta (degrees), parameters a2g.a / a2g.b."""
+    a2g = CFG["a2g"]
+    return 1.0 / (1.0 + a2g["a"] * np.exp(-a2g["b"] * (theta_deg - a2g["a"])))
+
+
+def fspl_db(d):
+    """Free-space path loss (dB) at 3-D distance d (m) and carrier fc_hz."""
+    return 20 * np.log10(4 * np.pi * CFG["fc_hz"] * d / C)
+
+
 def channel_gain(ux, uy, X, Y, H, boxes=None, rng=None, fading=None, excess_loss_db=None, shadow=None):
     """Linear power gain from drone(s) at (X,Y,H) to users (ux,uy).
     X,Y,H are arrays of shape (P,). Returns (P, N).
@@ -454,8 +465,8 @@ def channel_gain(ux, uy, X, Y, H, boxes=None, rng=None, fading=None, excess_loss
     dy = uy[None, :] - Y[:, None]
     d = np.sqrt(dx**2 + dy**2 + H[:, None]**2)
     theta = np.degrees(np.arcsin(H[:, None] / d))
-    p_los = 1.0 / (1.0 + a2g["a"] * np.exp(-a2g["b"] * (theta - a2g["a"])))
-    fspl = 20 * np.log10(4 * np.pi * CFG["fc_hz"] * d / C)
+    p_los = p_los_al_hourani(theta)
+    fspl = fspl_db(d)
     fade = 1.0
     if rng is not None and (CFG["fading"]["enabled"] if fading is None else fading):
         los = rng.uniform(size=d.shape) < p_los

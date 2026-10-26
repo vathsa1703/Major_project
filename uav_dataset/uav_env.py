@@ -169,6 +169,9 @@ class UAVEnv(gym.Env):
         self.place_links = None if isinstance(links, np.ndarray) else links
         self.boxes = links if self.place_links is None else np.zeros((0, 4))
         self._make_true_world()
+        # optional replacement of the TRUE channel (search.prepare_env installs the find-and-serve world, so uplink
+        # and downlink share one large-scale truth); None = the true channel below. Cleared on every reset.
+        self.truth_hook = None
         self.P, self.V = md.simulate_positions(self.scenario_seed, self.sc, self.users)   # (T+1, n, 2)
         self.active = md.activity_mask(self.users, self.T, self.dt)    # (T+1, n) bool, or None = everyone counts
         self.min_rate = self.users["min_rate_bps"].values
@@ -218,6 +221,8 @@ class UAVEnv(gym.Env):
         planners use (known buildings, obstacles.excess_loss_db, no shadowing); "true" = the world env.step serves
         (with the mismatch, if any). Identical when the mismatch is off."""
         assert model in ("nominal", "true"), f"model must be 'nominal' or 'true', not {model!r}"
+        if model == "true" and self.truth_hook is not None:
+            return self.truth_hook(ux, uy, X, Y, H, rng, fading)
         if model == "nominal" or not self.mismatch:
             return md.channel_gain(ux, uy, X, Y, H, self.links, rng, fading)
         shadow = None
