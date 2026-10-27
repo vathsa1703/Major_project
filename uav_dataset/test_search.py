@@ -386,6 +386,38 @@ def test_scorer_equals_env_coverage_when_every_phone_is_attached():
         pytest.skip("not every phone attached from this spot")
 
 
+def test_screened_b6_references_agree_with_the_unscreened_ones_on_a_full_evaluation():
+    """At a full evaluation (t = 0) the screened references choose exactly what B6 / B6true choose."""
+    import baselines as bl
+    for screened, plain in ((S.B6Positions(), bl.B6GridAltitude()), (S.B6TrueScreened(), bl.B6True())):
+        env, _ = fresh("base")
+        screened.reset(env)
+        plain.reset(env)
+        screened.plan(env)
+        plain.plan(env)
+        assert np.allclose(screened.target, plain.target)
+
+
+def test_scorer_reuses_env_service_exactly():
+    env, world = fresh("c1_clean", seed=5, overrides={"n_users": 20})
+    p = S.make_pilot("B0c")
+    p.reset(env)
+    for _ in range(3):
+        _, _, _, _, info = env.step(p.act(env))
+        a, att = X.Scorer(env, world).served_share(env, info["p_tx_w"], info)
+        b, _ = X.Scorer(env, world).served_share(env, info["p_tx_w"])
+        assert att == 1.0                                    # the clean control hears every phone from the centre
+        assert a["noma_opt"] == pytest.approx(b["noma_opt"], abs=1e-12) and a["oma_opt"] == b["oma_opt"]
+
+
+def test_report_reads_part_files_with_mixed_row_widths(tmp_path):
+    """Old part files: a reference pilot wrote a short header first, search pilots appended longer rows."""
+    (tmp_path / "episodes_0of2.csv").write_text("a,b,time_s\n1,2,3.0\n4,5,6,7,8.0\n", encoding="utf-8")
+    (tmp_path / "episodes_1of2.csv").write_text("a,b,c,d,time_s\n9,10,11,12,13.0\n", encoding="utf-8")
+    df = X.read_episodes(sorted(tmp_path.glob("episodes_*.csv")))
+    assert len(df) == 3 and list(df.c.fillna(-1)) == [-1, 6, 11] and list(df.time_s) == [3.0, 8.0, 13.0]
+
+
 def test_evaluation_seeds_are_refused_while_the_preregistration_is_a_draft():
     with pytest.raises(SystemExit):
         X.check_seeds([3000], allow_eval=False)

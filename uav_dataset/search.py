@@ -31,7 +31,18 @@ from collections import namedtuple
 import numpy as np
 
 import make_dataset as md
-from baselines import BCFG, B0Fixed, B6GridAltitude, Policy, _grid, explicit_classes, go_to, make_policy
+from baselines import (
+    BCFG,
+    B0Fixed,
+    B6GridAltitude,
+    B6True,
+    Policy,
+    _grid,
+    explicit_classes,
+    go_to,
+    make_policy,
+    refine_spot,
+)
 
 Measurement = namedtuple("Measurement", "t x y h ids rss ta")
 SQRT3 = np.sqrt(3.0)
@@ -1277,6 +1288,23 @@ class B6Positions(B6GridAltitude):
         self.target = (CX[j], CY[j], CH[j])
 
 
+class B6TrueScreened(B6True):
+    """B6trueS (reference, upper bound): baselines.B6True (true positions AND the true channel, then the off-grid
+    pattern search refine_spot on the true channel) with the same screened grid search as B6pos and the search pilots
+    (search.serve). SPEED for the evaluation: unscreened B6true costs ~750 s per 900 s flight on the largest dev
+    scenario (the true channel of 981 candidates x 600 phones every 10 s)."""
+    name = "B6trueS"
+
+    def plan(self, env):
+        CX, CY, CH = self.candidates(env)
+        p_w = env.p_max_w * self.power
+        cov = screened_scores(self, env.t, len(CX), lambda sel: env.evaluate(CX[sel], CY[sel], CH[sel], p_w,
+                                                                                model="true"))
+        j = self.pick(env, cov, CX, CY, CH)
+        x, y, h, _ = refine_spot(env, CX[j], CY[j], CH[j], p_w, "true", value=float(cov[j]))
+        self.target = (x, y, h)
+
+
 def screened_scores(pilot, t, n, score):
     """Scores of n serving candidates (the last one = 'stay'), screened by search.serve: every full_every_s seconds
     score all of them and remember the screen_top best grid candidates; in between score only those and 'stay'
@@ -1312,7 +1340,7 @@ SEARCH_PILOTS = {"S0": S0Lawnmower, "S1": S1Informative, "S1d": S1Detect, "FS": 
 
 
 def make_pilot(name):
-    """A pilot by name: S0[:h=..,s=..,o=..], S1, S1d, FS, SL, S2, B0c[:h=..], B6pos, or any baseline
+    """A pilot by name: S0[:h=..,s=..,o=..], S1, S1d, FS, SL, S2, B0c[:h=..], B6pos, B6trueS, or any baseline
     (baselines.make_policy, e.g. 'B6true', 'B6rep:f=0.5,sigma=10')."""
     base, _, args = name.partition(":")
     kw = _kw(args)
@@ -1325,6 +1353,8 @@ def make_pilot(name):
         return B0Centre(**kw)
     if base == "B6pos":
         return B6Positions()
+    if base == "B6trueS":
+        return B6TrueScreened()
     return make_policy(name)
 
 

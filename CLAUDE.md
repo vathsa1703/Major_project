@@ -109,7 +109,10 @@ Change settings only in `config.yaml` (one config per dataset version). Splits b
   uplink/downlink truth via env.truth_hook, grid estimator, pilots S0/S1/FS/SL/S2), `search_exp.py`, `test_search.py`,
   profiles search_static_900 (primary, 48 Wh) / _300; draft prereg docs/prereg/find_serve.md (DRAFT: evaluation seeds
   refused). Dev finding: feasibility gate FAILS (no lawnmower reaches 50% correctly located in 900 s) and the estimator
-  is overconfident under hidden buildings; design decision pending.
+  was overconfident under hidden buildings. Owner 2026-10-27 "fix and re-aim" (D-59 draft): calibration fix (unknown-
+  building state, 6 dB, temperature 0.4: calibration 0.42 -> 0.85 on S0* streams), speed-up (~1-2 min per 900 s
+  flight, 6 parallel processes), P2 serving = PRIMARY (pooled gap closure; dev 0.68, proposed lower bound > 0.50),
+  P1 = S1 vs S0* AUC within 100 m (dev +0.22). Prereg section 12; still DRAFT until the coordinator freezes it.
   FINAL STUDIES (all pre-registered; integrated in final/integrate-2): VALUE OF LOCATION INFO PASSED (book 7.14; B6rep/B3rep,
   voi_exp.py): f* 0.5 on `hard`, 0.05 on sites_d20_t60_ann, GPS 10 vs 50 m no difference, reports must be < ~30 s old.
   ANTICIPATION RULE NOT CONFIRMED (7.15; anticip_exp.py): R^2 0.576 < 0.7, 5/8 calls < 7/8 (speed, mission length off);

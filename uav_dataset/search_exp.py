@@ -77,7 +77,10 @@ class Scorer:
         self.cov = {"noma_opt": [], "oma_opt": []}
         self.cov_env, self.att = [], []
 
-    def served_share(self, env, p_w):
+    def served_share(self, env, p_w, info=None):
+        """Served share per scheme and the attached share. With every switched-on phone attached, env.step has already
+        served exactly this user set with these gains under env.access: its coverage is reused (SPEED; identical,
+        test_scorer_reuses_env_service_exactly)."""
         w = self.w
         idx = w.transmitting(env)
         if not len(idx):
@@ -90,6 +93,9 @@ class Scorer:
             if not att.any():
                 out[scheme] = 0.0
                 continue
+            if info is not None and att.all() and scheme == env.access:
+                out[scheme] = float(info["coverage_access"])
+                continue
             served = md.access_rates(g, p_w, env.noise_psd, self.B, env.min_rate[idx][att], scheme, eps=env.sic_eps,
                                      rescue=env.rescue[idx][att], rescue_first=env.rescue_first,
                                      return_info=True)[1]["served"]
@@ -97,7 +103,7 @@ class Scorer:
         return out, float(att.mean())
 
     def step(self, env, info):
-        out, att = self.served_share(env, info["p_tx_w"])
+        out, att = self.served_share(env, info["p_tx_w"], info)
         for k, v in out.items():
             self.cov[k].append(v)
         self.cov_env.append(info["coverage_access"])
@@ -146,6 +152,11 @@ def sensitivity(s, err, n_on):
         out[f"correct_r{r}"] = float(ok.sum()) / n_on
         out[f"false_r{r}"] = float((loc & ~ok).sum()) / int(loc.sum()) if loc.any() else np.nan
     return out
+
+
+LOC_KEYS = (["t50", "t80", "auc", "final_correct", "final_located", "final_rescue_correct", "final_med_err",
+             "final_calib", "final_false_located", "final_heard"]
+            + [k for r in SENS_RADII for k in (f"final_correct_r{r}", f"final_false_r{r}", f"t80_r{r}", f"auc_r{r}")])
 
 
 def first_time(tl, col, level):
@@ -207,6 +218,8 @@ def run_episode(pilot_name, seed, listen=False, keep=False, score=True):
                     f"final_false_r{r}": float(last[f"false_r{r}"]),
                     f"t80_r{r}": first_time(tl, f"correct_r{r}", 0.8),
                     f"auc_r{r}": float(np.trapezoid(tl[f"correct_r{r}"], tl.t) / max(tl.t.max(), 1))}
+    if not len(tl):                                     # same columns for every pilot (one CSV header fits all rows)
+        row |= {k: np.nan for k in LOC_KEYS}
     row["time_s"] = round(time.time() - t0, 1)
     extras = dict(path=path, env=env, world=world, tracker=tracker, pilot=pol) if keep else None
     return row, tl, extras
@@ -228,10 +241,12 @@ def run(a):
     tasks = tasks[i::n]
     out = _out(a.tag)
     ep, tlf = out / f"episodes_{i}of{n}.csv", out / f"timeline_{i}of{n}.csv"
-    if ep.exists():
-        have = pd.read_csv(ep)
-        done = set(zip(have.profile, have.cell, have.pilot, have.seed, strict=True))
-        tasks = [t for t in tasks if (a.profile, *t) not in done]
+    done = set()                                     # resume across EVERY part file of this tag (other splits too)
+    parts = sorted(out.glob("episodes_*.csv"))
+    if parts:
+        have = read_episodes(parts)
+        done = set(zip(have.profile, have.cell, have.pilot, have.seed.astype(int), strict=True))
+    tasks = [t for t in tasks if (a.profile, *t) not in done]
     print(f"{len(tasks)} episodes -> {ep}", flush=True)
     t0 = time.time()
     for k, (cell, pilot, seed) in enumerate(tasks, 1):
@@ -247,13 +262,41 @@ def run(a):
               f"({row['time_s']:.0f} s; total {(time.time() - t0) / 60:.1f} min)", flush=True)
 
 
+def read_episodes(paths):
+    """Every episodes CSV of a tag as one table. Files written before 2026-10-27 may mix row widths (a reference pilot
+    first wrote a short header, search pilots then appended longer rows): each row is read with the header of ITS width
+    (the key order is fixed by run_episode; the full header comes from any file whose first row was a search pilot)."""
+    import csv
+    heads = {}
+    for f in paths:
+        with open(f, newline="", encoding="utf-8") as fh:
+            h = next(csv.reader(fh))
+            heads.setdefault(len(h), h)
+    rows = []
+    for f in paths:
+        with open(f, newline="", encoding="utf-8") as fh:
+            r = csv.reader(fh)
+            next(r)
+            for line in r:
+                h = heads.get(len(line))
+                if h is None:
+                    raise ValueError(f"{f}: a row with {len(line)} fields matches no known header")
+                rows.append(dict(zip(h, line, strict=True)))
+    df = pd.DataFrame(rows).replace("", np.nan)
+    for c in df.columns:
+        try:
+            df[c] = pd.to_numeric(df[c])
+        except (ValueError, TypeError):
+            pass
+    return df
+
+
 def load(tag):
     d = OUT / tag
     eps = sorted(d.glob("episodes_*.csv"))
     if not eps:
         raise SystemExit(f"no episodes in {d}")
-    df = pd.concat([pd.read_csv(p) for p in eps], ignore_index=True).drop_duplicates(
-        ["profile", "cell", "pilot", "seed"])
+    df = read_episodes(eps).drop_duplicates(["profile", "cell", "pilot", "seed"])
     tls = sorted(d.glob("timeline_*.csv"))
     tl = pd.concat([pd.read_csv(p) for p in tls], ignore_index=True) if tls else pd.DataFrame()
     return df, tl
@@ -317,10 +360,9 @@ def paired_block(d, T):
     if "auc_r100" in d and {"S0", "S1"} <= set(d.pilot):
         auc = d.pivot_table(index="seed", columns="pilot", values="auc_r100")
         r = auc["S1"] - auc["S0"]
-        q = auc["S1"] / auc["S0"].where(auc["S0"] > 1e-9)
         out.append(f"- P1 (secondary): AUC of correctly-located-within-100 m, S1 - S0: mean {r.mean():+.3f}, "
                    f"SD {r.std(ddof=1):.3f}; S1 {auc['S1'].mean():.3f} vs S0 {auc['S0'].mean():.3f}; "
-                   f"ratio S1/S0 mean {q.mean():.3f} (n {len(r)})")
+                   f"ratio of means {auc['S1'].mean() / max(auc['S0'].mean(), 1e-9):.2f} (n {len(r)})")
         for bound in (0.0, 0.02):
             out.append(f"  - n for a lower 95% bound of S1 - S0 > {bound:+.2f} with 80% power: "
                        f"{n_for_bound(r.mean(), r.std(ddof=1), bound)}")
@@ -337,6 +379,21 @@ def paired_block(d, T):
         for bound in (0.25, 0.5, 0.6):
             out.append(f"  - n for a lower 95% bound of G > {bound:.2f} with 80% power: "
                        f"{n_for_bound(G.mean(), G.std(ddof=1), bound)}")
+        num, dd = (piv["FS"] - piv["B0c"]).to_numpy(), den.to_numpy()
+        ok = np.isfinite(num) & np.isfinite(dd)
+        num, dd = num[ok], dd[ok]
+        Gp = num.sum() / dd.sum()
+        rng = np.random.default_rng(0)
+        b = rng.integers(0, len(num), size=(10000, len(num)))
+        with np.errstate(divide="ignore", invalid="ignore"):     # a resample can have no gap at all (control C3)
+            boot = num[b].sum(1) / dd[b].sum(1)
+        out.append(f"- P2 pooled gap closure sum(FS - B0c) / sum(B6pos - B0c): {Gp:.3f}, bootstrap 5% quantile "
+                   f"{np.quantile(boot, 0.05):.3f}, 95% {np.quantile(boot, 0.95):.3f} (n {len(num)}; 10,000 resamples)")
+        for nn in (40, 80):                          # what the bound would be with nn scenarios like these
+            bb = rng.integers(0, len(num), size=(10000, nn))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                q = np.quantile(num[bb].sum(1) / dd[bb].sum(1), 0.05)
+            out.append(f"  - with n = {nn} scenarios like these: expected 5% bootstrap bound ~{q:.3f}")
         for x, y in (("FS", "B0c"), ("FS", "B6pos"), ("FS", "SL"), ("FS", "S2"), ("FS", "S0"), ("B6true", "B6pos")):
             if {x, y} <= set(piv):
                 dd = piv[x] - piv[y]
