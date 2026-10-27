@@ -401,11 +401,15 @@ search:
   est:
     likelihood: mixture         # mixture = P_LoS N(mu_LoS, s) + (1 - P_LoS) N(mu_NLoS, s) on the textbook model (Al-Hourani
                                 # + KNOWN buildings); gaussian = the mean curve only (sensitivity arm)
-    sigma_link_db: 4.2          # assumed link noise std, dB (plus the known fading residual sigma_ff / sqrt(K))
+    sigma_link_db: 6.0          # assumed link noise std, dB (plus the known fading residual sigma_ff / sqrt(K)).
+                                # 4.2 until 2026-10-27; 6.0 chosen with blocked_prob and temperature (calibration fix)
     sigma_offset_db: 4.2        # assumed std of one unknown per-phone offset b (static shadowing, UE power tolerance,
                                 # body loss), dB; b ~ N(0, s_b^2) is marginalised (3-node Gauss-Hermite), so in effect
                                 # the likelihood works on RSS DIFFERENCES between spots
     miss_floor: 0.01            # P(not heard) is floored: eps + (1 - eps) Phi(.) (a missed phone may just be busy)
+    blocked_prob: 0.5           # each link may cross a building that is NOT on the planner's map, with this prior
+                                # probability; it then loses obstacles.excess_loss_db more (the project's nominal building
+                                # loss, a textbook value, not the truth). Tuned on dev seeds (prereg section 12)
     outlier_prob: 0.1           # robust likelihood: a spot is "unexplained" (unknown building, deep shadow) with this
     outlier_window_db: 60.0     # probability, then any RSS in a 60 dB window is equally likely. ENGINEERING CHOICES
                                 # (development: the 4 hidden buildings alone moved far phones by ~300 m without it)
@@ -414,7 +418,9 @@ search:
     angle_corr_rad: 0.1         # assumed angular decorrelation of the channel seen from the phone (rad): a spot counts
                                 # w = min(1, spot_m / (this x range)) times (tempered likelihood); null = every spot
                                 # counts fully. ENGINEERING CHOICE (a constant, not read from the truth)
-    grid_m: 20.0                # posterior grid, m (2 km map: 10,000 cells x 3 offset nodes, float32)
+    grid_m: 40.0                # posterior grid, m (2 km map: 2,500 cells x 3 offset nodes, float32). 40 m since
+                                # 2026-10-27 (speed): on dev seeds 0-9 it locates as well as 20 m (median error 103 vs
+                                # 104 m, correct within 100 m 0.56 vs 0.55, calibration 0.41 vs 0.42) at 1/3 of the cost
     refine_m: 5.0               # local refinement of compact posteriors (bilinear interpolation of the log-posterior
                                 # inside the mode's window, NOT a re-evaluation of the likelihood), m
     hpd: 0.9                    # credible mass of the highest-posterior-density (HPD) region
@@ -425,30 +431,49 @@ search:
     chunk: 64                   # ENGINEERING CHOICE (memory): phones per vectorised block
     track_every: 1              # 1 = follow every heard phone (all pre-registered runs). S0* TUNING ONLY uses 4 (every
                                 # 4th phone ID, the same subset in the denominator) to save run time
+    temperature: 0.4            # power-posterior temperature: every spot's log-likelihood is multiplied by this (< 1 =
+                                # wider, a correction for a misspecified model). CALIBRATION FIX 2026-10-27, chosen on
+                                # recorded S0* streams of dev seeds 0-9 (search_calib.py; prereg section 12) together
+                                # with blocked_prob 0.5 and sigma_link_db 6: calibration 0.42 -> 0.85, false-located
+                                # 0.57 -> 0.10 (within 100 m: 0.30 -> 0.14); located share 0.25 -> 0.008
+    lik_table: true             # SPEED (no model change): the spot likelihood is tabulated per noise std and gathered
+                                # (mean error 0.003 nats); false = the exact formula (tested to agree)
+    hover_close_s: 1            # a summary closes the open spot once it has this many seconds; later seconds at the
+                                # same hover location never count an already-counted phone again
   score_error_m: 50.0           # SCORING ONLY (truth): correctly located = located AND estimate within this, m
   # --- the pilots (decide every baselines.replan_every_steps = 10 s, like every other pilot)
   h_search_m: 120.0             # search altitude of S2, m. NOTE: 120 m (400 ft) is the usual legal limit for drones (EU
                                 # 2019/947 open category, US FAA Part 107); emergency flights may get an exemption
   arrive_tol_m: 1.0             # arrived at a waypoint = within this distance, horizontally and vertically
-  s0:                           # S0* lawnmower (boustrophedon), then serve. Tuned on dev seeds 0-9 over altitude
-    altitude_m: 120             # {50, 80, 120} x spacing {400, 700, 1000} x orientation {x, y} (search_exp.py tune-s0),
-    spacing_m: 700              # then FROZEN: values below = PLACEHOLDER until the tuning is run (see the pre-registration)
-    orientation: y              # lanes parallel to this axis
+  s0:                           # S0* lawnmower (boustrophedon), then serve. FROZEN 2026-10-26 after development tuning
+    altitude_m: 50              # (search_exp.py tune-s0, search_static_900, dev seeds 0-2, every 4th phone tracked) over
+    spacing_m: 700              # altitude {50, 120} x spacing {400, 700, 1000}, lanes along y (REDUCED from the planned
+    orientation: y              # {50, 80, 120} x {400, 700, 1000} x {x, y} for run time): best mean AUC 0.081 (h 50,
+                                # 700 m); next 0.059 (h 50, 400 m) and 0.059 (h 120, 700 m). Lanes parallel to `orientation`
   s1:                           # S1 informative search (D-optimal Fisher information gathered along the next 10 s leg)
     altitudes_m: [50, 100, 150]
     samples: 8                  # posterior samples per phone (systematic resampling). ENGINEERING CHOICE
     leg_step_m: 30.0            # the leg is sampled every this many metres (one spot each). ENGINEERING CHOICE
+    heading_bins: 32            # SPEED: far candidates are scored by the leg of their heading bin (11.25 deg; the leg end
+                                # points differ by < 15 m, below the 30 m spot scale). ENGINEERING CHOICE
     detect_term: false          # S1d (rubble arm): add new_phone_nats x expected NEW phones heard
     new_phone_nats: 3.0         # value of hearing a new phone, nats (~ log(map area / ring area)). ENGINEERING CHOICE
     rubble_assumed_db: 20.0     # S1d: the extra loss it assumes for an unheard trapped phone, dB
   s2:
     side_m: 500.0               # S2: the corners of a square of this side around the start, then serve
+  serve:                        # SPEED (planner, not physics): B6's serving search scores ALL candidates every
+    full_every_s: 60            # full_every_s, and in between only the screen_top best of the last full evaluation +
+    screen_top: 20              # 'stay'. Used identically by every serving search pilot AND by B6pos (same planner).
+                                # ENGINEERING CHOICES (as b6fc.screen_top); B6true is not screened (upper bound)
   fs:                           # FS = S1 until the stopping rule (no truth used), then serve and keep listening
     stop_located_share: 0.8     # stop when this share of the HEARD phones is located, OR the predicted coverage gain of
     max_search_frac: 0.4        # more search < the coverage lost by searching another 10 s, OR at t >= this x T (the
                                 # mission length: 360 s of 900, 120 s of 300). ENGINEERING CHOICE
-  b0c_altitude_m: 150           # B0c (best fixed centre spot): altitude tuned on dev seeds over altitude_levels_m
-                                # (search_exp.py tune-b0c); PLACEHOLDER until the tuning is run
+    value_window_s: 60          # the "value" rule compares the serving plan with the one this long ago (not before)
+  b0c_altitude_m: 300           # B0c (best fixed centre spot): FROZEN 2026-10-26 after tuning over altitude_levels_m
+                                # (search_exp.py tune-b0c, search_static_300, dev seeds 0-2; still crowds, so coverage
+                                # per second does not depend on T): 50/100/150/200/300 m -> 0.316/0.340/0.376/0.417/0.497
+                                # (the top of the allowed range wins)
   # --- seeds (pre-registration): development ONLY on 0-19; the evaluation seeds are refused by search_exp.py while
   # docs/prereg/find_serve.md is still a DRAFT
   seeds_dev: [0, 19]

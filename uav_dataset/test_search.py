@@ -178,7 +178,8 @@ def test_noise_off_three_spots_locate_within_one_grid_cell():
     around the phone (not on one line): the estimate lands within one grid cell."""
     md.apply_profile("search_static_900")
     e = md.CFG["search"]["est"]
-    e.update(likelihood="gaussian", sigma_link_db=0.3, sigma_offset_db=0.3, angle_corr_rad=None, outlier_prob=0.0)
+    e.update(likelihood="gaussian", sigma_link_db=0.3, sigma_offset_db=0.3, angle_corr_rad=None, outlier_prob=0.0,
+             temperature=1.0, blocked_prob=0.0)
     md.CFG["search"]["sigma_ff_db"] = 0.0
     tr = S.PhoneTracker(2000.0)
     truth = np.array([[733.0, 1210.0]])
@@ -222,6 +223,65 @@ def test_tracker_memory_budget():
     tr._new_rows(list(range(600)))
     mb = sum(b.nbytes for b in tr.blocks) / 1e6
     assert mb <= 80, mb
+
+
+def _noisy_case(lik_table):
+    md.apply_profile("search_static_900")
+    md.CFG["search"]["est"]["lik_table"] = lik_table
+    rng = np.random.default_rng(4)
+    truth = rng.uniform(300, 1700, size=(12, 2))
+    ang = np.linspace(0, 4 * np.pi, 60)
+    path = [(1000 + (200 + 8 * k) * np.cos(a), 1000 + (200 + 8 * k) * np.sin(a), 80.0) for k, a in enumerate(ang)]
+    noise = rng.normal(0, 3.0, size=(len(path), len(truth))).astype(np.float32)
+    tr = S.PhoneTracker(2000.0)
+    for t, (x, y, h) in enumerate(path):
+        g = md.channel_gain(truth[:, 0], truth[:, 1], np.array([x]), np.array([y]), np.array([h]))[0]
+        rss = (23.0 + 10 * np.log10(g)).astype(np.float32) + noise[t]
+        tr.ingest(S.Measurement(t, x, y, h, np.arange(len(truth)), rss, None))
+        if t % 10 == 9:
+            tr.summary()
+    return tr.summary()
+
+
+def test_fast_path_matches_the_slow_path():
+    """The tabulated spot likelihood (est.lik_table, the speed path) gives the same estimates, areas and located flags
+    as the exact formula on a small noisy case."""
+    fast, slow = _noisy_case(True), _noisy_case(False)
+    dm = np.hypot(*(fast["mean"] - slow["mean"]).T)                 # the posterior means agree for every phone ...
+    assert dm.max() < 2.0, dm
+    d = np.hypot(*(fast["est"] - slow["est"]).T)                    # ... the mode estimate of a FLAT posterior may
+    assert np.median(d) < 1.0 and np.all(d[slow["located"]] < 2.0)  # follow a peak cell that switches; located: same
+    assert np.allclose(fast["area"], slow["area"], rtol=0.05, atol=400)
+    assert np.array_equal(fast["located"], slow["located"])
+
+
+def test_likelihood_table_matches_the_exact_formula():
+    md.apply_profile("search_static_900")
+    for lik, pb in (("mixture", 0.0), ("gaussian", 0.0), ("mixture", 0.2), ("gaussian", 0.2)):
+        md.CFG["search"]["est"].update(likelihood=lik, blocked_prob=pb)
+        tr = S.PhoneTracker(2000.0)
+        m = tr.model(700.0, 1100.0, 120.0)
+        rbar = np.array([-80.0, -95.0, -104.0])
+        s = np.array([4.5, 4.9, 4.9])
+        tr.use_table = False
+        exact = tr._loglik(m, rbar, s)
+        tr.use_table = True
+        tab = tr._spot_loglik(m, rbar, s)
+        d = np.abs(exact - tab)
+        assert d.mean() < 0.01 and d.max() < 0.15, (lik, d.mean(), d.max())
+
+
+def test_a_hover_location_is_counted_once():
+    """Hovering longer does not make the posterior more confident about a phone already counted there."""
+    md.apply_profile("search_static_900")
+    md.CFG["search"]["sigma_ff_db"] = 0.0
+    tr = S.PhoneTracker(2000.0)
+    truth = np.array([[900.0, 1300.0]])
+    synthetic(tr, truth, [(500.0, 500.0, 100.0), (1500.0, 600.0, 100.0)])
+    synthetic(tr, truth, [(1000.0, 1000.0, 100.0)] * 5)
+    a = tr.summary()["area"][0]
+    synthetic(tr, truth, [(1000.0, 1000.0, 100.0)] * 20)
+    assert tr.summary()["area"][0] == pytest.approx(a)
 
 
 # ---------------------------------------------------------------- leakage guards
@@ -351,3 +411,49 @@ def test_truth_hook_is_off_unless_installed():
     a = env.gains(xy[:, 0], xy[:, 1], np.array([900.0]), np.array([900.0]), np.array([100.0]), "true")
     b = md.channel_gain(xy[:, 0], xy[:, 1], np.array([900.0]), np.array([900.0]), np.array([100.0]), env.true_boxes)
     assert np.array_equal(a, b)
+
+
+def test_timing_advance_arm_quantises_the_slant_range():
+    env, world = fresh("ta")
+    world.los_f = None                                     # no LoS state -> no NLoS bias in this check
+    env.x, env.y, env.h = 800.0, 1200.0, 100.0
+    m = S.UplinkSensor(world).measure(env)
+    _, _, d = world.link(m.ids, env.x, env.y, env.h)
+    assert np.array_equal(m.ta, np.floor(d[0] / md.CFG["search"]["ta"]["step_m"]).astype(np.int32))
+
+
+def test_rubble_arm_adds_static_loss_to_trapped_phones_only():
+    env, world = fresh("rubble")
+    trapped = env.users["class"].isin(md.CFG["search"]["rubble"]["classes"]).values
+    assert trapped.any() and np.all(world.rubble[~trapped] == 0)
+    assert np.all((world.rubble[trapped] >= 10) & (world.rubble[trapped] <= 30))
+
+
+def test_mission_length_is_honoured():
+    """Primary 900 s / 48 Wh, secondary 300 s / 16 Wh: env truncation, the pre-drawn fading and the FS cap follow T."""
+    for prof, T, wh in (("search_static_900", 900, 48), ("search_static_300", 300, 16)):
+        X.apply_cell(prof, "base")
+        env = UAVEnv(scenario_overrides=SMALL)
+        env.reset(seed=3)
+        world = S.prepare_env(env)
+        assert env.T == T and env.battery_j == wh * 3600 and world.ff.shape[0] == T + 1 and env.P.shape[0] == T + 1
+        assert float(md.CFG["search"]["fs"]["max_search_frac"]) * env.T == 0.4 * T
+
+
+def test_slope_table_matches_dpl_dr():
+    md.apply_profile("search_static_900")
+    tab = S.SlopeTable(2900.0, 300.0)
+    rng = np.random.default_rng(0)
+    r, h = rng.uniform(1, 2800, 5000), rng.uniform(50, 300, 5000)
+    assert np.abs(tab(r, h) - S.dpl_dr(r, h)).max() < 2e-3
+
+
+def test_calibration_score_uses_the_recorded_truth_only_for_scoring():
+    import search_calib as C
+    md.apply_profile("search_static_900")
+    tr = S.PhoneTracker(2000.0)
+    truth = np.array([[800.0, 1100.0], [1400.0, 500.0]])
+    ang = np.linspace(0, 2 * np.pi, 12, endpoint=False)
+    synthetic(tr, truth, [(1100.0 + 400 * np.cos(a), 800.0 + 400 * np.sin(a), 80.0) for a in ang])
+    r = C.score(tr, dict(xy=truth, on=np.arange(2)))
+    assert 0.0 <= r["calib"] <= 1.0 and r["correct100"] <= 1.0 and r["med_err"] < 200

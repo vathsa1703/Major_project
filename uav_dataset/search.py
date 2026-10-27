@@ -88,6 +88,23 @@ def dpl_dr(r, h):
     return (20.0 / np.log(10.0)) * r / d2 + (a2g["eta_los_db"] - a2g["eta_nlos_db"]) * dp_dtheta * dtheta_dr
 
 
+class SlopeTable:
+    """dpl_dr tabulated every metre of horizontal range and drone height (SPEED for S1; the slope is smooth, so the
+    nearest-metre value differs from the analytic one by < 1e-3 dB/m: test_slope_table_matches_dpl_dr)."""
+
+    def __init__(self, r_max, h_max):
+        self.r_max, self.h_max = int(np.ceil(r_max)) + 1, int(np.ceil(h_max)) + 1
+        r = np.arange(self.r_max + 1, dtype=float)
+        h = np.arange(self.h_max + 1, dtype=float)
+        self.T = dpl_dr(r[None, :], np.maximum(h[:, None], 1.0)).astype(np.float32).ravel()
+        self.nr = self.r_max + 1
+
+    def __call__(self, r, h):
+        ir = np.minimum(np.rint(r), self.r_max).astype(np.int32)
+        ih = np.minimum(np.rint(h), self.h_max).astype(np.int32)
+        return np.take(self.T, ih * self.nr + ir)
+
+
 class DirectionalField:
     """One unit-variance random field per phone over a D-dimensional input (here the unit vector from the phone to the
     drone), with correlation exp(-|a - b| / scale) (the exponential model; for unit vectors |a - b| ~ the angle in rad).
@@ -319,6 +336,58 @@ def _component(mask, seed):
         comp = h
 
 
+class _Block:
+    """est.chunk rows of log-posterior terms (k, 3 offset nodes, cells) float32."""
+    __slots__ = ("lp", "rows")
+
+    def __init__(self, k, ncell):
+        self.lp = np.zeros((k, 3, ncell), np.float32)
+        self.rows = np.full(k, -1, dtype=int)
+
+
+class _LikTable:
+    """The spot log-likelihood tabulated once per noise std s (SPEED; est.lik_table): for a given s it depends only on
+    the standardised residual a = (r - b - mu_LoS) / s and on P_LoS, so ll(a, P_LoS) is stored on a grid (a every
+    0.01 over +/- 25, P_LoS every 0.005) and gathered (nearest). Agrees with the exact formula within ~0.003 nats on
+    average and 0.1 at most (test_likelihood_table_matches_the_exact_formula). Needs the outlier floor (it fixes the
+    tails beyond +/- 25 s)."""
+    A, DA, NP = 25.0, 0.01, 201
+
+    def __init__(self, tracker, s):
+        a = np.arange(-self.A, self.A + self.DA / 2, self.DA)
+        p = np.linspace(0.0, 1.0, self.NP if tracker.mixture else 1)
+        phi = np.exp(-0.5 * a * a) / np.sqrt(2 * np.pi)
+        if tracker.mixture:
+            phin = np.exp(-0.5 * (a + tracker.delta / s) ** 2) / np.sqrt(2 * np.pi)
+            f = p[None, :] * phi[:, None] + (1 - p[None, :]) * phin[:, None]
+        else:
+            f = phi[:, None] + 0 * p[None, :]
+        pb = tracker.p_blk
+        if pb > 0:                                   # unknown building: everything db lower (a shifts by +db/s)
+            sh = tracker.blk_db / s
+            phib = np.exp(-0.5 * (a + sh) ** 2) / np.sqrt(2 * np.pi)
+            if tracker.mixture:
+                phibn = np.exp(-0.5 * (a + sh + tracker.delta / s) ** 2) / np.sqrt(2 * np.pi)
+                fb = p[None, :] * phib[:, None] + (1 - p[None, :]) * phibn[:, None]
+            else:
+                fb = phib[:, None] + 0 * p[None, :]
+            f = (1 - pb) * f + pb * fb
+        e = tracker.eps_out
+        self.T = np.log((1 - e) * f / s + e / float(tracker.e["outlier_window_db"])).astype(np.float32).ravel()
+        self.na, self.np_ = len(a), len(p)
+        self.inv, self.off = np.float32(1.0 / (s * self.DA)), np.float32(self.A / self.DA)
+
+    def __call__(self, r, mu, ip):
+        """r (h, 3, 1) residual-free RSS minus offset; mu (cells,) or (h, 1, cells); ip (cells,) P_LoS bins."""
+        ia = np.rint((r - mu) * self.inv + self.off)
+        np.clip(ia, 0, self.na - 1, out=ia)
+        idx = ia.astype(np.int32)
+        if self.np_ > 1:
+            idx *= self.np_
+            idx += ip
+        return np.take(self.T, idx)
+
+
 class PhoneTracker:
     """Grid Bayesian localisation of every heard phone (ESTIMATOR: never sees the truth; config `search.est`).
 
@@ -327,13 +396,19 @@ class PhoneTracker:
     P_LoS from Al-Hourani. A measured RSS r of a phone with unknown offset b (static shadowing, UE power tolerance, body
     loss; b ~ N(0, est.sigma_offset_db^2), marginalised on 3 Gauss-Hermite nodes, so only DIFFERENCES between spots
     locate the phone) has likelihood P_LoS N(r - b; mu_LoS, s^2) + (1 - P_LoS) N(r - b; mu_NLoS, s^2) (est.likelihood
-    mixture) or N(r - b; mean curve, s^2) (gaussian). Spots: seconds measured within est.spot_m of the spot's first
-    position are averaged (mean RSS of the seconds the phone was heard; s^2 = sigma_link^2 + sigma_ff_res^2 / n_heard),
-    with the model at the spot's mean drone position, so a hovering drone does not count the same shadowing again and
-    again (revisiting an old spot later is counted again: a mild overcount, documented). A phone seen before but not
-    heard in a spot adds log(eps + (1 - eps) P(not heard)) (negative information only for already-seen IDs, floored).
-    With search.ta enabled each spot also adds the timing-advance likelihood. Storage: rows x 3 nodes x cells float32
-    (600 phones x 10,000 cells = 72 MB) in fixed blocks of est.chunk rows; every temporary is one block."""
+    mixture) or N(r - b; mean curve, s^2) (gaussian), plus an outlier floor (est.outlier_prob, est.outlier_window_db).
+    Spots: seconds measured within est.spot_m of the spot's first position are averaged (mean RSS of the seconds the
+    phone was heard; s^2 = sigma_link^2 + sigma_ff_res^2 / n_heard) with the model at the spot's mean drone position.
+    A spot enters the posterior when it CLOSES (the drone leaves it); a summary force-closes a hover that lasted
+    est.hover_close_s, and later seconds at the same hover location never count a phone that was already counted
+    there (the shadowing is the same). Revisiting an old spot later counts again (a mild overcount, documented). A phone
+    seen before but not heard in a spot adds log(eps + (1 - eps) P(not heard)) (negative information only for
+    already-seen IDs, floored). Each spot's terms are multiplied by the angle weight (est.angle_corr_rad) and by the
+    power-posterior temperature est.temperature (a misspecification correction, tuned on development seeds).
+    With search.ta enabled each spot also adds the timing-advance likelihood.
+    Speed (no change to the model): spots enter only when they close; the spot likelihood is tabulated per noise std
+    (_LikTable, est.lik_table). Storage: 64-row blocks of rows x 3 nodes x cells float32 (600 phones on the 40 m grid:
+    18 MB)."""
 
     def __init__(self, L, known_boxes=None, unheard_extra_db=None):
         c = scfg()
@@ -359,17 +434,24 @@ class PhoneTracker:
         self.eps = float(e["miss_floor"])
         self.eps_out = float(e.get("outlier_prob") or 0.0)
         self.log_out = np.log(self.eps_out / float(e["outlier_window_db"])) if self.eps_out > 0 else None
+        self.temp = float(e.get("temperature") or 1.0)
+        self.p_blk = float(e.get("blocked_prob") or 0.0)
+        self.blk_db = float(md.CFG["obstacles"]["excess_loss_db"])
         self.spot_m = float(e["spot_m"])
         self.angle_corr = None if e.get("angle_corr_rad") is None else float(e["angle_corr_rad"])
         self.ta_on = bool(c["ta"]["enabled"])
         self.chunk = int(e["chunk"])
         self.track_every = int(e.get("track_every") or 1)
-        self.blocks = []                                     # est.chunk rows each: (chunk, 3, C) float32
+        self.hover_s = int(e.get("hover_close_s") or 1)
+        self.use_table = bool(e.get("lik_table", True)) and self.eps_out > 0
+        self._tables = {}
+        self.full = []                                       # _Block list
         self.n = 0
         self.row, self.ids = {}, []
         self.spots = []                                      # first position (x, y, h) of every spot
         self.n_meas = 0
         self._open = None
+        self._hover = None                                   # (anchor, rows already counted there) after a force-close
         self._cache = (None, None)
         self.unheard_extra = unheard_extra_db               # S1d only: map of where an unheard trapped phone could be
         self.unheard = np.zeros(self.C, np.float64) if unheard_extra_db is not None else None
@@ -392,57 +474,79 @@ class PhoneTracker:
                     l1pl=np.log(np.maximum(1 - pl, 1e-12)).astype(np.float32), pl=pl, d=d)
 
     def _miss(self, m):
-        """(3, C) log P(not heard) per offset node for one spot model m (floored)."""
+        """log P(not heard) per offset node, floored: maps m of shape (..., cells) -> (..., 3, cells)."""
         s1 = np.sqrt(self.var_link + self.var_ff)
-        if self.mixture:
-            z = (self.thr - m["mu_los"][None, :].astype(np.float64) - self.b[:, None]) / s1
-            p = m["pl"][None, :] * ndtr(z) + (1 - m["pl"][None, :]) * ndtr(z + self.delta / s1)
-        else:
-            p = ndtr((self.thr - m["mu"][None, :].astype(np.float64) - self.b[:, None]) / s1)
+        b = self.b[:, None]
+        def miss_at(extra):
+            if self.mixture:
+                z = (self.thr - m["mu_los"][..., None, :].astype(np.float64) + extra - b) / s1
+                pl = m["pl"][..., None, :]
+                return pl * ndtr(z) + (1 - pl) * ndtr(z + self.delta / s1)
+            return ndtr((self.thr - m["mu"][..., None, :].astype(np.float64) + extra - b) / s1)
+
+        p = miss_at(0.0)
+        if self.p_blk > 0:
+            p = (1 - self.p_blk) * p + self.p_blk * miss_at(self.blk_db)
         return np.log(self.eps + (1 - self.eps) * p).astype(np.float32)
 
     def _loglik(self, m, rbar, s):
-        """(h, 3, C) log-likelihood of mean RSS rbar (h,) with noise std s (h,) at every node and cell, with the
-        outlier floor: log((1 - eps_o) f(r) + eps_o / W) (f = mixture or Gaussian density, W = est.outlier_window_db),
-        so one spot that the textbook cannot explain (an unknown building, a deep shadow) costs at most
-        log(W / eps_o) more than a perfect fit."""
-        r = (rbar[:, None] - self.b[None, :]).astype(np.float32)                         # (h, 3)
+        """(h, 3, cells) log-likelihood of mean RSS rbar (h,) with noise std s (h,) at every node and cell (maps m of
+        shape (cells,) shared, or (h, cells) per row), with the outlier floor log((1 - eps_o) f(r) + eps_o / W) (f =
+        mixture or Gaussian density, W = est.outlier_window_db): one spot that the textbook cannot explain (an unknown
+        building, a deep shadow) costs at most log(W / eps_o) more than a perfect fit."""
+        r = (rbar[:, None] - self.b[None, :]).astype(np.float32)[:, :, None]            # (h, 3, 1)
         s = s.astype(np.float32)[:, None, None]
         norm = -np.log(s * np.float32(np.sqrt(2 * np.pi)))
-        if not self.mixture:
-            A = (r[:, :, None] - m["mu"][None, None, :]) / s
-            ll = norm - 0.5 * A * A
-        else:
-            A = (r[:, :, None] - m["mu_los"][None, None, :]) / s
+
+        def mp(k):
+            a = m[k]
+            return a[None, None, :] if a.ndim == 1 else a[:, None, :]
+
+        def mix(shift):
+            if not self.mixture:
+                A = (r - mp("mu") + shift) / s
+                return norm - 0.5 * A * A
+            A = (r - mp("mu_los") + shift) / s
             dl = np.float32(self.delta) / s
-            ll = norm + m["lpl"][None, None, :] - 0.5 * A * A + np.logaddexp(
-                np.float32(0.0), (m["l1pl"] - m["lpl"])[None, None, :] - 0.5 * dl * dl - dl * A)
+            lpl = mp("lpl")
+            return norm + lpl - 0.5 * A * A + np.logaddexp(np.float32(0.0), (mp("l1pl") - lpl) - 0.5 * dl * dl - dl * A)
+
+        ll = mix(np.float32(0.0))
+        if self.p_blk > 0:
+            ll = np.logaddexp(ll + np.float32(np.log1p(-self.p_blk)),
+                              mix(np.float32(self.blk_db)) + np.float32(np.log(self.p_blk)))
         if self.eps_out > 0:
             ll = np.logaddexp(ll + np.float32(np.log1p(-self.eps_out)), np.float32(self.log_out))
         return ll
 
     def _ta_loglik(self, m, k):
-        """(h, C) log-likelihood of timing-advance indices k (h,)."""
+        """(h, cells) log-likelihood of timing-advance indices k (h,) (maps (cells,) or (h, cells))."""
         step = float(self.c["ta"]["step_m"])
         beta = float(self.c["ta"]["nlos_bias_mean_m"])
-        d = m["d"][None, :]
+        d = m["d"] if m["d"].ndim == 2 else m["d"][None, :]
+        pl = m["pl"] if m["pl"].ndim == 2 else m["pl"][None, :]
         k = np.asarray(k, float)[:, None]
         los = (np.floor(d / step) == k).astype(float)
         nlos = np.exp(-np.maximum(0.0, k * step - d) / beta) - np.exp(-np.maximum(0.0, (k + 1) * step - d) / beta)
-        p = m["pl"][None, :] * los + (1 - m["pl"][None, :]) * nlos
-        return np.log(self.eps + (1 - self.eps) * p).astype(np.float32)
+        return np.log(self.eps + (1 - self.eps) * (pl * los + (1 - pl) * nlos)).astype(np.float32)
 
     # -- rows
     def _new_rows(self, ids):
-        need = self.n + len(ids)
-        while len(self.blocks) * self.chunk < need:          # fixed-size blocks: growing never copies
-            self.blocks.append(np.zeros((self.chunk, 3, self.C), np.float32))
-        for r in range(self.n, need):                         # a fresh row starts flat (unused rows collect junk)
-            self.blocks[r // self.chunk][r % self.chunk] = 0.0
-        for k, i in enumerate(ids):
-            self.row[int(i)] = self.n + k
+        for i in ids:
+            if not self.full or (self.full[-1].rows >= 0).all():
+                self.full.append(_Block(self.chunk, self.C))
+            blk = self.full[-1]
+            slot = int(np.argmax(blk.rows < 0))
+            blk.rows[slot] = self.n
+            blk.lp[slot] = 0.0
+            self.row[int(i)] = self.n
             self.ids.append(int(i))
-        self.n = need
+            self.n += 1
+
+    @property
+    def blocks(self):
+        """The storage arrays (for the memory test)."""
+        return [b.lp for b in self.full]
 
     # -- ingest
     def ingest(self, m):
@@ -455,12 +559,19 @@ class PhoneTracker:
             ax, ay, ah = self._open["anchor"]
             if np.sqrt((m.x - ax) ** 2 + (m.y - ay) ** 2 + (m.h - ah) ** 2) > self.spot_m:
                 self._close()
+        if self._hover is not None:
+            ax, ay, ah = self._hover[0]
+            if np.sqrt((m.x - ax) ** 2 + (m.y - ay) ** 2 + (m.h - ah) ** 2) > self.spot_m:
+                self._hover = None
         new = [int(i) for i in m.ids if int(i) not in self.row]
         if new:
             self._new_rows(new)
         if self._open is None:
-            self._open = dict(anchor=(m.x, m.y, m.h), pos=np.zeros(3), k=0, sum={}, cnt={}, ta={}, model=None)
-            self.spots.append((m.x, m.y, m.h))
+            counted = self._hover[1] if self._hover is not None else frozenset()
+            anchor = self._hover[0] if self._hover is not None else (m.x, m.y, m.h)
+            self._open = dict(anchor=anchor, pos=np.zeros(3), k=0, sum={}, cnt={}, ta={}, model=None, counted=counted)
+            if self._hover is None:
+                self.spots.append((m.x, m.y, m.h))
         o = self._open
         o["pos"] += (m.x, m.y, m.h)
         o["k"] += 1
@@ -481,23 +592,52 @@ class PhoneTracker:
             o.pop("curve", None)
         return o["model"], o["miss"]
 
-    def _add_spot(self, o, out, a, b):
-        """Add spot o's terms for rows a..b to out ((b - a, 3, C), in place)."""
+    def _add_block(self, o, blk):
+        """Add spot o's tempered terms to every live row of one block (in place)."""
         m, miss = self._spot_model(o)
-        out += miss[None]                                        # every seen phone missed ...
-        rows = np.array(sorted(r for r in o["cnt"] if a <= r < b), dtype=int)
-        if not len(rows):
+        live = blk.rows >= 0
+        if o["counted"]:
+            live &= ~np.isin(blk.rows, list(o["counted"]))
+        if not live.any():
             return
-        cnt = np.array([o["cnt"][r] for r in rows], dtype=float)
-        rbar = np.array([o["sum"][r] for r in rows]) / cnt
+        t = np.float32(self.temp)
+        if live.all():
+            blk.lp += t * miss[None]
+        else:
+            blk.lp[live] += t * miss[None]
+        slots = np.array([s for s in np.flatnonzero(live) if int(blk.rows[s]) in o["cnt"]], dtype=int)
+        if not len(slots):
+            return
+        rows = blk.rows[slots]
+        cnt = np.array([o["cnt"][int(r)] for r in rows], dtype=float)
+        rbar = np.array([o["sum"][int(r)] for r in rows]) / cnt
         s = np.sqrt(self.var_link + self.var_ff / cnt)
-        ll = self._loglik(m, rbar, s)                            # ... except the ones heard in this spot
+        ll = self._spot_loglik(m, rbar, s)
         if self.ta_on and o["ta"]:
-            k = np.round(np.array([o["ta"][r] for r in rows]) / cnt)
+            k = np.round(np.array([o["ta"].get(int(r), 0) for r in rows]) / cnt)
             ll += self._ta_loglik(m, k)[:, None, :]
         if self.angle_corr is not None:
             ll *= self.spot_weight(o, rbar)[:, None, None]
-        out[rows - a] += ll - miss[None]
+        ll -= miss[None]
+        ll *= t
+        blk.lp[slots] += ll
+
+    def _spot_loglik(self, m, rbar, s):
+        """(h, 3, C) spot log-likelihood: the tabulated one (est.lik_table, grouped by noise std) or the exact one."""
+        if not self.use_table:
+            return self._loglik(m, rbar, s)
+        if "ip" not in m:
+            m["ip"] = np.rint(m["pl"] * (_LikTable.NP - 1)).astype(np.int32)
+        mu = m["mu_los"] if self.mixture else m["mu"]
+        out = np.empty((len(rbar), 3, self.C), np.float32)
+        for sv in np.unique(np.round(s, 6)):
+            g = np.flatnonzero(np.isclose(np.round(s, 6), sv))
+            tab = self._tables.get(sv)
+            if tab is None:
+                tab = self._tables[sv] = _LikTable(self, float(sv))
+            r = (rbar[g, None] - self.b[None, :]).astype(np.float32)[:, :, None]
+            out[g] = tab(r, mu[None, None, :], m["ip"])
+        return out
 
     def spot_weight(self, o, rbar):
         """Angle-aware tempering (est.angle_corr_rad): the channel is correlated in the ANGLE seen from the phone, so
@@ -506,7 +646,7 @@ class PhoneTracker:
         curve at the spot's altitude from the phone's mean RSS (no buildings; an NLoS or blocked phone looks farther,
         which only lowers its weight). A heuristic (composite likelihood), documented in the pre-registration."""
         if "curve" not in o:
-            x, y, h = o["pos"] / o["k"]
+            h = (o["pos"] / o["k"])[2]
             r = np.arange(0.0, 3.0 * self.L, 5.0)
             d = np.sqrt(r * r + h * h)
             pl = md.p_los_al_hourani(np.degrees(np.arcsin(h / d)))
@@ -518,76 +658,89 @@ class PhoneTracker:
 
     def _close(self):
         o, self._open = self._open, None
-        for bi, blk in enumerate(self.blocks):
-            a = bi * self.chunk
-            self._add_spot(o, blk, a, a + self.chunk)
+        for blk in self.full:
+            self._add_block(o, blk)
         if self.unheard is not None:
             m, _ = self._spot_model(o)
             s1 = np.sqrt(self.var_link + self.var_ff)
             p = ndtr((self.thr - (m["mu"].astype(np.float64) - float(self.unheard_extra))) / s1)
-            self.unheard += np.log(self.eps + (1 - self.eps) * p)
+            self.unheard += self.temp * np.log(self.eps + (1 - self.eps) * p)
+        return o
 
-    def log_post_rows(self, a, b):
-        """(b - a, C) log-posterior (offset marginalised, unnormalised) of rows a..b, the open spot included."""
-        assert a % self.chunk == 0 and b - a <= self.chunk, "rows are read one block at a time"
-        out = self.blocks[a // self.chunk][: b - a].copy()
-        if self._open is not None:
-            self._add_spot(self._open, out, a, b)
-        L = out.astype(np.float64) + GH3_LOGW[None, :, None]
-        mx = L.max(axis=1)
-        return mx + np.log(np.exp(L - mx[:, None, :]).sum(axis=1))
+    def _force_close_hover(self):
+        """A summary during a long hover: close the open spot now; later seconds at this hover location do not count
+        the phones that were already counted there again."""
+        o = self._open
+        if o is None or o["k"] < self.hover_s:
+            return
+        self._close()
+        self._hover = (o["anchor"], frozenset(o["counted"]) | frozenset(range(self.n)))
 
     # -- summaries
+    def _log_post(self, blk):
+        """(k, cells) offset-marginalised log-posterior of a block, normalised to max 0 per row."""
+        L = blk.lp + GH3_LOGW.astype(np.float32)[None, :, None]           # float32 throughout (speed)
+        mx = L.max(axis=1)
+        L -= mx[:, None, :]
+        np.exp(L, out=L)
+        L = mx + np.log(L.sum(axis=1))
+        return L - L.max(axis=1, keepdims=True)
+
     def summary(self, samples=None):
         """Posterior summary of every heard phone (cached until the next ingest). Per phone (rows in the order first
         heard): ids; est (n, 2) point estimate = mean of the MAIN MODE (the 8-connected part of the 90% HPD region that
         holds the most probable cell; for a phone whose region is larger than 64 cells: the posterior mean within
         est.mode_radius_m of the most probable cell); mean, cov (n, 2), (n, 2, 2) of the whole posterior; area (n,)
         of the HPD region (m^2; compact ones refined on an est.refine_m grid by interpolating the log-posterior);
-        one_mode (n,); located = area <= pi locate_radius^2 and one_mode; samples (n, S, 2) if asked (systematic
-        resampling at (k + 0.5) / S, cell centres; S = search.s1.samples unless given)."""
+        one_mode (n,); located = area <= pi locate_radius^2 and one_mode; samples (n, S, 2) (systematic resampling at
+        (k + 0.5) / S, cell centres; S = search.s1.samples unless given). Uses the CLOSED spots (a hover that lasted
+        est.hover_close_s is closed first)."""
         S = int(self.c["s1"]["samples"] if samples is None else samples)
         key = (self.n_meas, S)
         if self._cache[0] == key:
             return self._cache[1]
+        self._force_close_hover()
         e, n = self.e, self.n
         hpd = float(e["hpd"])
         a_loc = np.pi * float(e["locate_radius_m"]) ** 2
-        cell_a = self.cell ** 2
         est, mean = np.zeros((n, 2)), np.zeros((n, 2))
         cov, area = np.zeros((n, 2, 2)), np.zeros(n)
         one = np.zeros(n, bool)
         smp = np.zeros((n, S, 2))
-        self._p = np.zeros((n, self.C), np.float32)
-        self._thr = np.zeros(n)
-        for a in range(0, n, self.chunk):
-            b = min(n, a + self.chunk)
-            L = self.log_post_rows(a, b)
-            L -= L.max(axis=1, keepdims=True)
+        self._post = {}                                      # row -> (p, thr, idx or None) for hpd_contains
+        for blk in self.full:
+            live = np.flatnonzero(blk.rows >= 0)
+            if not len(live):
+                continue
+            L = self._log_post(blk)[live]
             p = np.exp(L)
             p /= p.sum(axis=1, keepdims=True)
-            k = b - a
-            self._p[a:b] = p
+            rows = blk.rows[live]
+            CX, CY = self.cx[None, :], self.cy[None, :]
             mx, my = p @ self.cx, p @ self.cy
-            mean[a:b] = np.column_stack([mx, my])
-            dx, dy = self.cx[None, :] - mx[:, None], self.cy[None, :] - my[:, None]
-            cov[a:b, 0, 0] = (p * dx * dx).sum(1)
-            cov[a:b, 1, 1] = (p * dy * dy).sum(1)
-            cov[a:b, 0, 1] = cov[a:b, 1, 0] = (p * dx * dy).sum(1)
+            mean[rows] = np.column_stack([mx, my])
+            exx, eyy, exy = p @ (self.cx * self.cx), p @ (self.cy * self.cy), p @ (self.cx * self.cy)
+            cov[rows, 0, 0] = np.maximum(exx - mx * mx, 0.0)
+            cov[rows, 1, 1] = np.maximum(eyy - my * my, 0.0)
+            cov[rows, 0, 1] = cov[rows, 1, 0] = exy - mx * my
             srt = -np.sort(-p, axis=1)
-            cnt = np.minimum(np.argmax(np.cumsum(srt, axis=1) >= hpd - 1e-12, axis=1) + 1, self.C)
-            thr = srt[np.arange(k), cnt - 1]
-            self._thr[a:b] = thr
-            for i in range(k):
-                est[a + i], area[a + i], one[a + i] = self._mode(L[i], p[i], thr[i], int(cnt[i]), cell_a, a_loc, hpd)
+            cnt = np.minimum(np.argmax(np.cumsum(srt, axis=1) >= hpd - 1e-12, axis=1) + 1, p.shape[1])
+            thr = srt[np.arange(len(live)), cnt - 1]
+            for k, r in enumerate(rows):
+                est[r], area[r], one[r] = self._mode(L[k].reshape(self.nx, self.nx), p[k].reshape(self.nx, self.nx),
+                                                     0, 0, thr[k], int(cnt[k]), a_loc, hpd)
+                self._post[int(r)] = (p[k], thr[k])
             if S:
                 cdf = np.cumsum(p, axis=1)
                 cdf[:, -1] = 1.0
+                k = len(live)
                 off = np.arange(k)[:, None]
                 q = (off + (np.arange(S)[None, :] + 0.5) / S).ravel()
-                j = np.searchsorted((cdf + off).ravel(), q) - np.repeat(np.arange(k) * self.C, S)
-                j = np.clip(j, 0, self.C - 1).reshape(k, S)
-                smp[a:b, :, 0], smp[a:b, :, 1] = self.cx[j], self.cy[j]
+                j = np.searchsorted((cdf + off).ravel(), q) - np.repeat(np.arange(k) * p.shape[1], S)
+                j = np.clip(j, 0, p.shape[1] - 1).reshape(k, S)
+                gx = np.take_along_axis(np.broadcast_to(CX, p.shape), j, axis=1)
+                gy = np.take_along_axis(np.broadcast_to(CY, p.shape), j, axis=1)
+                smp[rows, :, 0], smp[rows, :, 1] = gx, gy
         out = dict(ids=np.array(self.ids, dtype=int), est=est, mean=mean, cov=cov, area=area, one_mode=one,
                    located=(area <= a_loc + 1e-9) & one)
         if S:
@@ -595,27 +748,29 @@ class PhoneTracker:
         self._cache = (key, out)
         return out
 
-    def _mode(self, L, p, thr, count, cell_a, a_loc, hpd):
-        """(point estimate, HPD area, one connected mode) of one phone (see summary)."""
-        nx = self.nx
-        j = int(np.argmax(p))
+    def _mode(self, L2, p2, i0, j0, thr, count, a_loc, hpd):
+        """(point estimate, HPD area, one connected mode) of one phone (see summary). L2, p2: its (side, side) window
+        of grid cells starting at grid index (i0, j0) (the full grid: (0, 0))."""
+        cell = self.cell
+        ja, jb = np.unravel_index(int(np.argmax(p2)), p2.shape)
+        gx_all = (i0 + np.arange(p2.shape[0]) + 0.5) * cell
+        gy_all = (j0 + np.arange(p2.shape[1]) + 0.5) * cell
         if count > 64:
-            near = (self.cx - self.cx[j]) ** 2 + (self.cy - self.cy[j]) ** 2 <= float(self.e["mode_radius_m"]) ** 2
-            w = p[near]
-            return np.array([w @ self.cx[near], w @ self.cy[near]]) / w.sum(), count * cell_a, False
-        reg = np.flatnonzero(p >= thr)
-        ix, iy = reg // nx, reg % nx
-        i0, i1 = max(ix.min() - 1, 0), min(ix.max() + 1, nx - 1)
-        j0, j1 = max(iy.min() - 1, 0), min(iy.max() + 1, nx - 1)
-        P2, L2 = p.reshape(nx, nx)[i0:i1 + 1, j0:j1 + 1], L.reshape(nx, nx)[i0:i1 + 1, j0:j1 + 1]
+            R = float(self.e["mode_radius_m"])
+            near = (gx_all[:, None] - gx_all[ja]) ** 2 + (gy_all[None, :] - gy_all[jb]) ** 2 <= R * R
+            w = p2 * near
+            return np.array([w.sum(1) @ gx_all, w.sum(0) @ gy_all]) / w.sum(), count * cell * cell, False
+        ix, iy = np.nonzero(p2 >= thr)
+        a0, a1 = max(ix.min() - 1, 0), min(ix.max() + 1, p2.shape[0] - 1)
+        b0, b1 = max(iy.min() - 1, 0), min(iy.max() + 1, p2.shape[1] - 1)
+        P2, L2 = p2[a0:a1 + 1, b0:b1 + 1], L2[a0:a1 + 1, b0:b1 + 1]
         mask = P2 >= thr
-        comp = _component(mask, (j // nx - i0, j % nx - j0))
+        comp = _component(mask, (ja - a0, jb - b0))
         w = P2 * comp
-        gx = (np.arange(i0, i1 + 1) + 0.5) * self.cell
-        gy = (np.arange(j0, j1 + 1) + 0.5) * self.cell
+        gx, gy = gx_all[a0:a1 + 1], gy_all[b0:b1 + 1]
         est = np.array([w.sum(1) @ gx, w.sum(0) @ gy]) / w.sum()
-        a_c, one_c = count * cell_a, bool(comp.sum() == mask.sum())
-        f = int(round(self.cell / float(self.e["refine_m"])))
+        a_c, one_c = count * cell * cell, bool(comp.sum() == mask.sum())
+        f = int(round(cell / float(self.e["refine_m"])))
         mass_w = P2.sum()
         if f <= 1 or a_c > 4 * a_loc or mass_w < hpd:
             return est, a_c, one_c
@@ -636,18 +791,20 @@ class PhoneTracker:
         jf = np.unravel_index(int(np.argmax(pf)), pf.shape)
         compf = _component(mf, jf)
         wf = pf * compf
-        fx = (i0 + (np.arange(wi * f) + 0.5) / f) * self.cell
-        fy = (j0 + (np.arange(wj * f) + 0.5) / f) * self.cell
+        fx = (i0 + a0 + (np.arange(wi * f) + 0.5) / f) * cell
+        fy = (j0 + b0 + (np.arange(wj * f) + 0.5) / f) * cell
         est_f = np.array([wf.sum(1) @ fx, wf.sum(0) @ fy]) / wf.sum()
-        return est_f, mf.sum() * (self.cell / f) ** 2, bool(compf.sum() == mf.sum())
+        return est_f, mf.sum() * (cell / f) ** 2, bool(compf.sum() == mf.sum())
 
     def hpd_contains(self, xy):
         """SCORING ONLY (the scorer passes the truth): is each heard phone's point xy (n, 2) inside its 90% HPD region
         (coarse grid)? Uses the last summary."""
         self.summary()
-        ix = np.clip((np.asarray(xy)[:, 0] / self.cell).astype(int), 0, self.nx - 1)
-        iy = np.clip((np.asarray(xy)[:, 1] / self.cell).astype(int), 0, self.nx - 1)
-        return self._p[np.arange(self.n), ix * self.nx + iy] >= self._thr * (1 - 1e-5)
+        xy = np.asarray(xy, dtype=float)
+        ix = np.clip((xy[:, 0] / self.cell).astype(int), 0, self.nx - 1)
+        iy = np.clip((xy[:, 1] / self.cell).astype(int), 0, self.nx - 1)
+        cell = ix * self.nx + iy
+        return np.array([self._post[r][0][cell[r]] >= self._post[r][1] * (1 - 1e-5) for r in range(self.n)], bool)
 
 
 # ---------------------------------------------------------------- what a search pilot may read
@@ -805,12 +962,16 @@ class SearchPilot(B6GridAltitude):
         self.mode, self.t_stop = "serve", int(v.t)
 
     def serve_values(self, v):
-        """(candidates CX, CY, CH, believed coverage) of B6's candidates for the current estimates (None if < 2)."""
+        """(candidates CX, CY, CH, believed coverage) of B6's candidates for the current estimates (None if < 2);
+        screened (search.serve): candidates not scored this time get -inf."""
         s = self.tracker.summary()
         if len(s["ids"]) < 2:
             return None
         CX, CY, CH = self.candidates(v)
-        return CX, CY, CH, v.evaluate_belief(s["est"], CX, CY, CH, v.p_max_w * self.power)
+        p_w = v.p_max_w * self.power
+        cov = screened_scores(self, v.t, len(CX),
+                              lambda sel: v.evaluate_belief(s["est"], CX[sel], CY[sel], CH[sel], p_w))
+        return CX, CY, CH, cov
 
     def serve_plan(self, v, values=None):
         r = values or self.serve_values(v)
@@ -915,7 +1076,10 @@ class S1Informative(SearchPilot):
                q -> sample; s^2 = sigma_link^2 + fading residual^2)
       Sigma_i  covariance of i's posterior; log det(I + Sigma F) is the information gain of a Gaussian (D-optimal
                design): large when i is uncertain and the leg looks at it from a NEW direction.
-    Ties: the closest candidate. If every value is 0: the candidate farthest from every spot measured."""
+    Ties: the closest candidate. If every value is 0: the candidate farthest from every spot measured.
+    SPEED (2026-10-27): only the next K s matter, so a candidate farther than v_max x K is scored by the leg of its
+    heading bin (s1.heading_bins equal bins, the representative leg flies the bin's centre direction for the full
+    v_max x K) at its altitude; nearer candidates by their own leg. ~108 legs instead of 588 candidates."""
     name = "S1"
 
     def plan(self, v):
@@ -949,7 +1113,23 @@ class S1Informative(SearchPilot):
         tr = self.tracker
         S = int(c1["samples"])
         s = tr.summary(S)
-        pts, valid = self.leg_points(v, X, Y, H)                     # (P, Q, 3)
+        CX, CY, CH = X, Y, H                                         # the candidates; X, Y, H below = unique legs
+        reach = v.uav["v_max_mps"] * BCFG["replan_every_steps"]
+        nb = int(c1["heading_bins"])
+        far = np.hypot(CX - v.x, CY - v.y) > reach
+        hb = np.mod(np.rint(np.arctan2(CY - v.y, CX - v.x) / (2 * np.pi / nb)), nb).astype(int)
+        key = np.where(far, hb, -1 - np.arange(len(CX)))             # near candidates keep their own leg
+        legs, inv = np.unique(np.column_stack([key, CH]), axis=0, return_inverse=True)
+        inv = inv.ravel()
+        X, Y, H = np.empty(len(legs)), np.empty(len(legs)), legs[:, 1].astype(float)
+        for li in range(len(legs)):
+            k = int(legs[li, 0])
+            if k >= 0:
+                th = k * 2 * np.pi / nb
+                X[li], Y[li] = v.x + (reach + 1.0) * np.cos(th), v.y + (reach + 1.0) * np.sin(th)
+            else:
+                X[li], Y[li] = CX[-1 - k], CY[-1 - k]
+        pts, valid = self.leg_points(v, X, Y, H)                     # (legs, Q, 3)
         spots = np.array(tr.spots, dtype=float) if tr.spots else np.array([[v.x, v.y, v.h]])
         d2 = ((pts[:, :, None, :] - spots[None, None, :, :]) ** 2).sum(-1).min(axis=2)
         dmin = np.sqrt(d2)
@@ -958,35 +1138,40 @@ class S1Informative(SearchPilot):
             dmin[:, q] = np.minimum(dmin[:, q], dq)
         w = (1.0 - np.exp(-dmin / tr.spot_m)) * valid                # (P, Q)
         sig2 = tr.var_link + tr.var_ff
+        if getattr(self, "_slope", None) is None:
+            self._slope = SlopeTable(np.sqrt(2) * v.L + 10, v.uav["h_max_m"])
         gain = np.zeros(len(X))
         U = np.flatnonzero(~s["located"])
         ch = max(1, int(tr.chunk) // 2)
+        P32 = pts.astype(np.float32)
+        hq = np.broadcast_to(P32[:, :, None, None, 2], (len(X), pts.shape[1], 1, 1))
+        wq = (w / (sig2 * S)).astype(np.float32)[:, :, None, None]   # mean over the S samples folded in
         for a in range(0, len(U), ch):
             u = U[a:a + ch]
-            smp = s["samples"][u]                                    # (u, S, 2)
-            dx = smp[None, None, :, :, 0] - pts[:, :, None, None, 0]  # (P, Q, u, S)
-            dy = smp[None, None, :, :, 1] - pts[:, :, None, None, 1]
-            r = np.maximum(np.hypot(dx, dy), 1.0)
-            g2 = dpl_dr(r, pts[:, :, None, None, 2]) ** 2 / sig2 * w[:, :, None, None]
-            ex, ey = dx / r, dy / r
-            F11 = (g2 * ex * ex).mean(-1).sum(1)
-            F12 = (g2 * ex * ey).mean(-1).sum(1)
-            F22 = (g2 * ey * ey).mean(-1).sum(1)                     # (P, u)
+            smp = s["samples"][u].astype(np.float32)                 # (u, S, 2)
+            dx = smp[None, None, :, :, 0] - P32[:, :, None, None, 0]  # (P, Q, u, S) float32
+            dy = smp[None, None, :, :, 1] - P32[:, :, None, None, 1]
+            r2 = np.maximum(dx * dx + dy * dy, np.float32(1.0))
+            g = self._slope(np.sqrt(r2), hq)
+            B = g * g / r2 * wq                                      # g^2 w / (sig2 S r^2); F = sum B d d^T
+            F11 = (B * dx * dx).sum(axis=(1, 3), dtype=np.float64)
+            F12 = (B * dx * dy).sum(axis=(1, 3), dtype=np.float64)
+            F22 = (B * dy * dy).sum(axis=(1, 3), dtype=np.float64)   # (P, u)
             cv = s["cov"][u]
             S11, S12, S22 = cv[:, 0, 0][None], cv[:, 0, 1][None], cv[:, 1, 1][None]
             A11, A12 = S11 * F11 + S12 * F12, S11 * F12 + S12 * F22
             A21, A22 = S12 * F11 + S22 * F12, S12 * F12 + S22 * F22
             gain += np.log(np.maximum((1 + A11) * (1 + A22) - A12 * A21, 1.0)).sum(axis=1)
-        value = gain + self.detect_value(v, X, Y, H, s)
-        d = np.hypot(X - v.x, Y - v.y)
+        value = (gain + self.detect_value(v, X, Y, H, s))[inv]          # back to the candidates
+        d = np.hypot(CX - v.x, CY - v.y)
         if value.max() <= 0:
-            far = dmin.max(axis=1)
-            best = np.flatnonzero(far >= far.max() - 1e-9)
+            farthest = dmin.max(axis=1)[inv]
+            best = np.flatnonzero(farthest >= farthest.max() - 1e-9)
         else:
             best = np.flatnonzero(value >= value.max() * (1 - 1e-12))
         j = best[np.argmin(d[best])]
-        self.target = (float(X[j]), float(Y[j]), float(H[j]))
-        self.last_value = dict(gain=gain, value=value)
+        self.target = (float(CX[j]), float(CY[j]), float(CH[j]))
+        self.last_value = dict(gain=gain[inv], value=value)
 
     def detect_value(self, v, X, Y, H, s):
         return 0.0
@@ -1021,16 +1206,18 @@ class FindServe(S1Informative):
     """FS: S1's informative search until the stopping rule (no truth used), then serve (B6 on the estimates, every
     K s) and keep listening. Stop at the first decision where (a) the share of the HEARD phones that are located >=
     fs.stop_located_share, or (b) the predicted gain of more search is smaller than what searching another K s costs:
-    gain = (C_t(j_t) - C_t(j_prev)) x (T - t - K) < loss = (C_t(j_t) - C_t(here)) x K, where C_t = believed serving
-    coverage of B6's candidates under the CURRENT estimates, j_t its best candidate now and j_prev the best one 10 s ago
-    (so gain = what the last 10 s of listening improved the serving plan, assumed to repeat once and to pay for the rest
-    of the mission; loss = what searching another K s costs against serving now), or (c) t >= fs.max_search_frac x T.
-    Once serving, it never searches again (simple, documented)."""
+    gain = (C_t(j_t) - C_t(j_old)) / (W / K) x (T - t - K) < loss = (C_t(j_t) - C_t(here)) x K, where C_t = believed
+    serving coverage of B6's candidates under the CURRENT estimates, j_t its best candidate now and j_old the best one
+    W = fs.value_window_s ago (so gain = what one decision of listening improved the serving plan on average over the
+    last W s, assumed to repeat once and to pay for the rest of the mission; loss = what searching another K s costs
+    against serving now; not before t = W), or (c) t >= fs.max_search_frac x T. Once serving, it never searches again
+    (simple, documented). Development 2026-10-27: the first version compared with the plan 10 s ago and stopped at
+    t = 10-20 s whenever an early plan stayed the same; W = 60 s."""
     name = "FS"
 
     def start(self, v):
         super().start(v)
-        self.prev_j = None
+        self.plan_hist = {}
         self.stop_reason = None
 
     def plan(self, v):
@@ -1046,11 +1233,13 @@ class FindServe(S1Informative):
             elif values is not None:
                 cov = values[3][:-1]                                  # the grid candidates (fixed order); [-1] = here
                 j = int(np.argmax(cov))
-                if self.prev_j is not None:
-                    gain = (cov[j] - cov[self.prev_j]) * max(0, v.T - v.t - K)
+                W = int(f["value_window_s"])
+                j_old = self.plan_hist.get(int(v.t) - W)
+                if j_old is not None and np.isfinite(cov[j_old]):
+                    gain = (cov[j] - cov[j_old]) / max(1.0, W / K) * max(0, v.T - v.t - K)
                     if gain < (cov[j] - float(values[3][-1])) * K:
                         reason = "value"
-                self.prev_j = j
+                self.plan_hist[int(v.t)] = j
             if reason is None and v.t >= float(f["max_search_frac"]) * v.T:
                 reason = "time"
             if reason is not None:
@@ -1077,8 +1266,32 @@ class B0Centre(B0Fixed):
 
 class B6Positions(B6GridAltitude):
     """B6pos (reference): B6 on the TRUE positions of the switched-on phones with the NOMINAL channel (what perfect
-    localisation would give B6)."""
+    localisation would give B6), with the same screened serving search as the search pilots (search.serve)."""
     name = "B6pos"
+
+    def plan(self, env):
+        CX, CY, CH = self.candidates(env)
+        p_w = env.p_max_w * self.power
+        cov = screened_scores(self, env.t, len(CX), lambda sel: env.evaluate(CX[sel], CY[sel], CH[sel], p_w))
+        j = self.pick(env, cov, CX, CY, CH)
+        self.target = (CX[j], CY[j], CH[j])
+
+
+def screened_scores(pilot, t, n, score):
+    """Scores of n serving candidates (the last one = 'stay'), screened by search.serve: every full_every_s seconds
+    score all of them and remember the screen_top best grid candidates; in between score only those and 'stay'
+    (-inf for the rest). score(sel) returns the scores of the candidate indices sel."""
+    c = scfg()["serve"]
+    last = getattr(pilot, "_full_t", None)
+    if last is None or t - last >= int(c["full_every_s"]) or getattr(pilot, "_top_n", None) != n:
+        cov = np.asarray(score(np.arange(n)), dtype=float)
+        pilot._top = np.argsort(-cov[:-1], kind="stable")[: int(c["screen_top"])]
+        pilot._full_t, pilot._top_n = t, n
+        return cov
+    sel = np.append(pilot._top, n - 1)
+    cov = np.full(n, -np.inf)
+    cov[sel] = score(sel)
+    return cov
 
 
 class Listener:

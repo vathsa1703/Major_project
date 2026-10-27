@@ -115,7 +115,8 @@ def locate_row(tracker, env, world, t):
     row = dict(t=int(t), heard=len(ids) / n_on)
     if not len(ids):
         return row | dict(located=0.0, correct=0.0, rescue_correct=0.0, med_err=np.nan, med_err_located=np.nan,
-                          false_located=np.nan, calib=np.nan, **{f"correct_r{r}": 0.0 for r in SENS_RADII})
+                          false_located=np.nan, calib=np.nan, **{f"correct_r{r}": 0.0 for r in SENS_RADII},
+                          **{f"false_r{r}": np.nan for r in SENS_RADII})
     true = world.xy[ids]
     err = np.hypot(s["est"][:, 0] - true[:, 0], s["est"][:, 1] - true[:, 1])
     correct = s["located"] & (err <= float(md.CFG["search"]["score_error_m"]))
@@ -134,14 +135,16 @@ SENS_RADII = (50, 75, 100)
 
 
 def sensitivity(s, err, n_on):
-    """DEVELOPMENT DIAGNOSTIC (not pre-registered): correctly-located share if 'located' used a radius r instead of
-    est.locate_radius_m (HPD area <= pi r^2, one mode) and the error tolerance scaled with it (score_error x r / 30)."""
-    c = md.CFG["search"]
-    r0 = float(c["est"]["locate_radius_m"])
+    """Correctly located within r m (r = 50, 75, 100): the 90% HPD region is no larger than a circle of radius r, it is
+    one connected mode, AND the estimate is within r m of the truth. r = 100 is the SECONDARY P1 metric (prereg
+    section 12); 50 and 75 are reported without a pass mark. Also the false-located share at r (located at r but the
+    estimate more than r m off, over the phones located at r)."""
     out = {}
     for r in SENS_RADII:
-        ok = (s["area"] <= np.pi * r * r) & s["one_mode"] & (err <= float(c["score_error_m"]) * r / r0)
+        loc = (s["area"] <= np.pi * r * r) & s["one_mode"]
+        ok = loc & (err <= r)
         out[f"correct_r{r}"] = float(ok.sum()) / n_on
+        out[f"false_r{r}"] = float((loc & ~ok).sum()) / int(loc.sum()) if loc.any() else np.nan
     return out
 
 
@@ -199,9 +202,11 @@ def run_episode(pilot_name, seed, listen=False, keep=False, score=True):
                     final_rescue_correct=float(last.rescue_correct), final_med_err=float(last.med_err),
                     final_calib=float(last.calib), final_false_located=float(last.false_located),
                     final_heard=float(last.heard))
-        for r in SENS_RADII:                             # development diagnostic only (not pre-registered)
+        for r in SENS_RADII:                             # r100 = the secondary P1 metric; 50 / 75 reported only
             row |= {f"final_correct_r{r}": float(last[f"correct_r{r}"]),
-                    f"t80_r{r}": first_time(tl, f"correct_r{r}", 0.8)}
+                    f"final_false_r{r}": float(last[f"false_r{r}"]),
+                    f"t80_r{r}": first_time(tl, f"correct_r{r}", 0.8),
+                    f"auc_r{r}": float(np.trapezoid(tl[f"correct_r{r}"], tl.t) / max(tl.t.max(), 1))}
     row["time_s"] = round(time.time() - t0, 1)
     extras = dict(path=path, env=env, world=world, tracker=tracker, pilot=pol) if keep else None
     return row, tl, extras
@@ -275,23 +280,31 @@ def report(a):
     lines = [f"# Find-and-serve {f'DEVELOPMENT runs (seeds {seeds}): NOT RESULTS' if dev else 'runs'}", ""]
     for (prof, cell), d in df.groupby(["profile", "cell"], sort=False):
         lines += [f"## {prof}, cell `{cell}` ({d.seed.nunique()} scenarios, T = {int(d['T'].iloc[0])} s)", "",
-                  "| pilot | coverage NOMA | coverage OMA | correctly located (end) | AUC located | t80 s (reached) "
-                  "| median error m | calibration | energy Wh | s/episode |",
-                  "|---|---|---|---|---|---|---|---|---|---|"]
+                  "| pilot | coverage NOMA | coverage OMA | correct 100 m (end) | false 100 m | AUC 100 m "
+                  "| correct 50 m (end) | false-located | calibration | median error m | energy Wh | s/flight |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for p, e in d.groupby("pilot", sort=False):
-            reached = int(np.isfinite(e.get("t80", pd.Series(dtype=float))).sum()) if "t80" in e else 0
-            lines.append(f"| {p} | {fmt(e.coverage_noma)} | {fmt(e.coverage_oma)} | {fmt(e.get('final_correct', []))} "
-                         f"| {fmt(e.get('auc', []))} | {fmt(e.get('t80', []), 0)} ({reached}/{len(e)}) "
-                         f"| {fmt(e.get('final_med_err', []), 0)} | {fmt(e.get('final_calib', []))} "
-                         f"| {fmt(e.energy_wh, 2)} | {e.time_s.mean():.0f} |")
+            g = lambda k, e=e: e[k] if k in e else pd.Series(dtype=float)  # noqa: E731
+            lines.append(f"| {p} | {fmt(e.coverage_noma)} | {fmt(e.coverage_oma)} | {fmt(g('final_correct_r100'))} "
+                         f"| {fmt(g('final_false_r100'), 2)} | {fmt(g('auc_r100'))} | {fmt(g('final_correct'))} "
+                         f"| {fmt(g('final_false_located'), 2)} | {fmt(g('final_calib'), 2)} "
+                         f"| {fmt(g('final_med_err'), 0)} | {fmt(e.energy_wh, 1)} | {e.time_s.mean():.0f} |")
         lines += [""] + paired_block(d, float(d["T"].iloc[0])) + [""]
     text = "\n".join(lines)
     print(text)
     (OUT / a.tag / "report.md").write_text(text, encoding="utf-8")
 
 
+def n_for_bound(mean, sd, bound, alpha_z=1.645, power_z=0.84):
+    """Scenarios needed so that the one-sided 95% lower bound of a mean is above `bound` with 80% power, if the true
+    mean and SD are the development ones (normal approximation): n = ((z_a + z_b) SD / (mean - bound))^2."""
+    if not (np.isfinite(mean) and np.isfinite(sd)) or mean <= bound:
+        return np.inf
+    return int(np.ceil(((alpha_z + power_z) * sd / (mean - bound)) ** 2))
+
+
 def paired_block(d, T):
-    """Pre-registered quantities on these runs (development: feasibility gate and paired SDs only)."""
+    """Pre-registration quantities on these runs (development: the gate, paired SDs and the n they imply)."""
     piv = d.pivot_table(index="seed", columns="pilot", values="coverage_noma")
     t80 = d.pivot_table(index="seed", columns="pilot", values="t80", dropna=False)
     t50 = d.pivot_table(index="seed", columns="pilot", values="t50", dropna=False)
@@ -299,26 +312,39 @@ def paired_block(d, T):
     if "S0" in t80:
         reach = np.isfinite(t80["S0"]).mean()
         reach50 = np.isfinite(t50["S0"]).mean()
-        out.append(f"- feasibility gate: S0 reaches 80% correctly located within {T:.0f} s in {reach:.0%} of "
-                   f"scenarios (gate >= ~70%); 50% in {reach50:.0%}")
-    if {"S0", "S1"} <= set(t80):
-        for name, tt in (("t80", t80), ("t50", t50)):
-            r = np.log(tt["S1"].fillna(T)) - np.log(tt["S0"].fillna(T))
-            out.append(f"- log({name} S1 / {name} S0), censored at {T:.0f} s: mean {r.mean():.3f}, "
-                       f"SD {r.std(ddof=1):.3f}, geometric-mean ratio {np.exp(r.mean()):.3f} (n {len(r)})")
+        out.append(f"- feasibility gate (50 m standard): S0 reaches 80% correctly located within {T:.0f} s in "
+                   f"{reach:.0%} of scenarios (gate >= ~70%); 50% in {reach50:.0%}")
+    if "auc_r100" in d and {"S0", "S1"} <= set(d.pilot):
+        auc = d.pivot_table(index="seed", columns="pilot", values="auc_r100")
+        r = auc["S1"] - auc["S0"]
+        q = auc["S1"] / auc["S0"].where(auc["S0"] > 1e-9)
+        out.append(f"- P1 (secondary): AUC of correctly-located-within-100 m, S1 - S0: mean {r.mean():+.3f}, "
+                   f"SD {r.std(ddof=1):.3f}; S1 {auc['S1'].mean():.3f} vs S0 {auc['S0'].mean():.3f}; "
+                   f"ratio S1/S0 mean {q.mean():.3f} (n {len(r)})")
+        for bound in (0.0, 0.02):
+            out.append(f"  - n for a lower 95% bound of S1 - S0 > {bound:+.2f} with 80% power: "
+                       f"{n_for_bound(r.mean(), r.std(ddof=1), bound)}")
+        if "auc_r50" in d:
+            a50 = d.pivot_table(index="seed", columns="pilot", values="auc_r50")
+            r50 = a50["S1"] - a50["S0"]
+            out.append(f"  - (50 m, no pass mark) S1 - S0: mean {r50.mean():+.3f}, SD {r50.std(ddof=1):.3f}")
     if {"FS", "B0c", "B6pos"} <= set(piv):
         den = piv["B6pos"] - piv["B0c"]
         G = (piv["FS"] - piv["B0c"]) / den.where(den.abs() > 1e-9)
-        out.append(f"- gap closure G = (FS - B0c) / (B6pos - B0c): mean {G.mean():.3f}, SD {G.std(ddof=1):.3f} "
-                   f"(B6pos - B0c mean {den.mean():.3f})")
-        for x, y in (("FS", "B0c"), ("FS", "B6pos"), ("FS", "SL"), ("FS", "S2"), ("S0", "FS")):
+        out.append(f"- P2 (PRIMARY) gap closure G = (FS - B0c) / (B6pos - B0c): mean {G.mean():.3f}, "
+                   f"SD {G.std(ddof=1):.3f}, min {G.min():.3f} (B6pos - B0c mean {den.mean():.3f}; "
+                   f"n {G.notna().sum()})")
+        for bound in (0.25, 0.5, 0.6):
+            out.append(f"  - n for a lower 95% bound of G > {bound:.2f} with 80% power: "
+                       f"{n_for_bound(G.mean(), G.std(ddof=1), bound)}")
+        for x, y in (("FS", "B0c"), ("FS", "B6pos"), ("FS", "SL"), ("FS", "S2"), ("FS", "S0"), ("B6true", "B6pos")):
             if {x, y} <= set(piv):
                 dd = piv[x] - piv[y]
                 out.append(f"- coverage {x} - {y}: mean {dd.mean():+.4f}, SD {dd.std(ddof=1):.4f}")
-        sd = G.std(ddof=1)
-        if np.isfinite(sd) and sd > 0:
-            n_req = int(np.ceil(((1.645 + 0.84) * sd / max(G.mean() - 0.5, 0.05)) ** 2))
-            out.append(f"- sample size for P2 (lower 95% bound >= 0.50 with 80% power at the dev mean): n ~ {n_req}")
+    if {"coverage_noma", "coverage_oma"} <= set(d):
+        for pl, e in d.groupby("pilot", sort=False):
+            dd = e.coverage_noma - e.coverage_oma
+            out.append(f"- NOMA - OMA (same flights), {pl}: mean {dd.mean():+.4f}, SD {dd.std(ddof=1):.4f}")
     return out
 
 
@@ -329,7 +355,7 @@ def tune_s0(a):
     f = out / f"tune_s0_{a.profile}.csv"
     have = pd.read_csv(f) if f.exists() else pd.DataFrame(columns=["pilot", "seed"])
     done = set(zip(have.pilot, have.seed, strict=True))
-    names = a.variants.split(",") if a.variants else [f"S0:h={h},s={sp},o={o}" for h in (50, 80, 120)
+    names = a.variants.split(";") if a.variants else [f"S0:h={h},s={sp},o={o}" for h in (50, 80, 120)
                                                       for sp in (400, 700, 1000) for o in ("x", "y")]
     for name in names:
         for seed in seeds:
@@ -441,7 +467,7 @@ def main():
         t.add_argument("--seeds", default=seeds)
         t.add_argument("--tag", default="tune")
         t.add_argument("--track-every", type=int, default=4, help="tune-s0: follow every k-th phone ID only")
-        t.add_argument("--variants", default="", help="tune-s0: explicit pilot names (e.g. the frozen S0 for the gate)")
+        t.add_argument("--variants", default="", help="tune-s0: pilot names separated by ;")
         t.set_defaults(fn=fn)
     p = sub.add_parser("picture")
     p.add_argument("--profile", default=PROFILE)

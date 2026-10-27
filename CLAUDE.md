@@ -105,6 +105,11 @@ Change settings only in `config.yaml` (one config per dataset version). Splits b
   all 8 full-AI agents below the bar (best 0.680 vs 0.756/0.753) and below B6. Stage 5 quadcopter + 3D page built (4.9):
   coverage gap -0.003..-0.012, wind <= 0.002. D-56: contributions = anticipation rule + value of location info; hybrid
   timing AI; round 2 dropped. Kaggle CLI set up (owner's key in the user folder; never read it).
+  FIND-AND-SERVE (contribution 3, owner GO 2026-10-26) PHASE A built on branch search/find-serve: `search.py` (shared
+  uplink/downlink truth via env.truth_hook, grid estimator, pilots S0/S1/FS/SL/S2), `search_exp.py`, `test_search.py`,
+  profiles search_static_900 (primary, 48 Wh) / _300; draft prereg docs/prereg/find_serve.md (DRAFT: evaluation seeds
+  refused). Dev finding: feasibility gate FAILS (no lawnmower reaches 50% correctly located in 900 s) and the estimator
+  is overconfident under hidden buildings; design decision pending.
   FINAL STUDIES (all pre-registered; integrated in final/integrate-2): VALUE OF LOCATION INFO PASSED (book 7.14; B6rep/B3rep,
   voi_exp.py): f* 0.5 on `hard`, 0.05 on sites_d20_t60_ann, GPS 10 vs 50 m no difference, reports must be < ~30 s old.
   ANTICIPATION RULE NOT CONFIRMED (7.15; anticip_exp.py): R^2 0.576 < 0.7, 5/8 calls < 7/8 (speed, mission length off);
