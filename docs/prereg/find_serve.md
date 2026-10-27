@@ -1,10 +1,10 @@
 # Pre-registration: find-and-serve (locate survivors from their phones' uplink, then serve them)
 
-**Status: DRAFT - PENDING REVIEW.** Pass marks are proposals; the coordinator freezes them after the feasibility report
-(section 9). Until this line no longer says DRAFT, `search_exp.py` refuses every seed outside the development range
-0-19. Approved by the owner on 2026-10-26 ("find-and-serve"); design reviewed by an independent agent the same day (its
+**Status: FROZEN on 2026-10-27 (owner: "freeze and run"), code commit 90acf62.** The pass marks are those of section 12.4,
+unchanged from the proposal; the evaluation seeds (3000-3039) are released from this point (section 12.5). While this status
+line said the study was still open, `search_exp.py` refused every seed outside the development range 0-19. Approved by the owner on 2026-10-26 ("find-and-serve"); design reviewed by an independent agent the same day (its
 MUST/SHOULD list is built in, section 11); owner decision the same day: 15-minute primary mission (section 3).
-Phase A only: machinery, tests, this draft and development runs on seeds 0-19. **No evaluation seed has been run.**
+Phase A (machinery, tests, development runs on seeds 0-19) is complete. **No evaluation seed had been run when this was frozen.**
 
 Code: `uav_dataset/search.py` (truth, sensor, estimator, pilots), `uav_dataset/search_exp.py` (runner, scorer,
 report, tuning, picture), `uav_dataset/test_search.py`, config section `search:`, profiles `search_static_900`
@@ -447,3 +447,14 @@ estimator constants were chosen on seeds 0-9).
   load (900 s: ~600 s per seed, 300 s: ~170 s per seed). Laptop, 6 parallel processes (`--part k/6`, one thread
   each): about 2 h wall-clock (unscreened B6true: 3.5-4.5 h). Kaggle (CPU notebook, 4 vCPU, assumed 12 h session
   limit, to verify): 3 kernels x 4 processes (`--part k/12`) about 45-60 min each; or one kernel about 2.5 h.
+
+### 12.5 Freeze (2026-10-27)
+
+The owner released the study with "freeze and run" on 2026-10-27, after reading the development results and the marks of
+section 12.4 in plain words. Frozen as written in 12.4: P2 (primary) = lower 95% bootstrap bound of the pooled gap closure
+> 0.50 (`search_static_900`, `noma_opt`, base cell); P1 (secondary) = lower bound of S1 - S0* in AUC within 100 m > 0; the
+secondary family Holm-corrected; B6trueS as the true-channel reference. Evaluation: seeds 3000-3039 (40 scenarios) in the
+primary 900 s / 48 Wh setting, and the same seeds in the secondary 300 s / 16 Wh setting (reported descriptively), pilots
+S0, S1, FS, SL, S2, B0c, B6pos, B6trueS, six parallel processes. The noise ladder and the TA / rubble arms (exploratory)
+come after the main run and are not part of the confirmatory result. Nothing in sections 1-12.4 is changed by this
+freeze, and the result is reported whatever it is, including a failed P2.
